@@ -48,6 +48,7 @@ import {
   startAsteriskList,
 } from './edit-helpers';
 import { frontmatter } from './frontmatter';
+import { frontmatterProperties } from './frontmatter-properties';
 import { imageBlocks } from './image-blocks';
 import { highlightMarkdown } from './highlight';
 import { inlinePreview } from './inline-preview';
@@ -355,6 +356,7 @@ export function AtomicCodeMirrorEditor({
           tables({
             onLinkClick: handleLinkClick,
           }),
+          frontmatterProperties(),
           imageBlocks(),
           inlinePreview({
             onLinkClick: handleLinkClick,
