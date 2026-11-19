@@ -28,6 +28,7 @@ import {
   undo,
 } from '@codemirror/commands';
 import { markdown, markdownKeymap, markdownLanguage } from '@codemirror/lang-markdown';
+import type { MarkdownExtension } from '@lezer/markdown';
 import {
   SearchQuery,
   closeSearchPanel,
@@ -60,6 +61,7 @@ import { tables } from './table-widget';
 // `extensions` don't force-remount the editor on every render.
 const EMPTY_CODE_LANGUAGES: readonly LanguageDescription[] = [];
 const EMPTY_EXTENSIONS: readonly Extension[] = [];
+const EMPTY_MARKDOWN_EXTENSIONS: readonly MarkdownExtension[] = [];
 
 function defaultOpenLink(url: string): void {
   try {
@@ -201,6 +203,12 @@ export interface AtomicCodeMirrorEditorProps {
   codeLanguages?: readonly LanguageDescription[];
 
   /**
+   * Extra syntax for the markdown parser (`@lezer/markdown` extensions),
+   * e.g. more kinds of autolinks. Captured at mount like `extensions`.
+   */
+  markdownExtensions?: readonly MarkdownExtension[];
+
+  /**
    * Extra CodeMirror 6 extensions appended to the built-in set.
    * This is the hook for layering in additional plugins — autocomplete
    * sources, custom decorations (wiki-links, block refs, footnotes),
@@ -259,6 +267,7 @@ export function AtomicCodeMirrorEditor({
   onLinkClick,
   editorHandleRef,
   codeLanguages = EMPTY_CODE_LANGUAGES,
+  markdownExtensions = EMPTY_MARKDOWN_EXTENSIONS,
   extensions = EMPTY_EXTENSIONS,
 }: AtomicCodeMirrorEditorProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -338,7 +347,7 @@ export function AtomicCodeMirrorEditor({
           markdown({
             base: markdownLanguage,
             codeLanguages: [...codeLanguages],
-            extensions: [highlightMarkdown, frontmatter],
+            extensions: [highlightMarkdown, frontmatter, ...markdownExtensions],
           }),
           // Extend closeBrackets to markdown's symmetric delimiters.
           markdownLanguage.data.of({
