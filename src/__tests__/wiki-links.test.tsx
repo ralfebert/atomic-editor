@@ -160,6 +160,62 @@ describe('wikiLinks', () => {
     expect(view.dom.textContent).toContain('[[not-an-atom-id]]');
   });
 
+  describe('image embeds', () => {
+    const resolveImage = async (target: string) => ({
+      target,
+      label: target,
+      status: 'resolved' as const,
+      imageUrl: target.endsWith('.png') ? `vault://${target}` : undefined,
+    });
+
+    async function settle() {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+
+    it('renders an image block below the line and hides the source', async () => {
+      const view = makeView('Intro\n![[pics/cat.png]]\nAfter', [wikiLinks({ resolve: resolveImage })]);
+      await settle();
+
+      const image = view.dom.querySelector<HTMLImageElement>('.cm-atomic-image img');
+      expect(image?.getAttribute('src')).toBe('vault://pics/cat.png');
+      expect(image?.alt).toBe('pics/cat.png');
+      const hidden = view.dom.querySelector('.cm-atomic-wiki-link-hidden-syntax');
+      expect(hidden?.textContent).toBe('![[pics/cat.png]]');
+      expect(view.state.doc.toString()).toBe('Intro\n![[pics/cat.png]]\nAfter');
+    });
+
+    it('resolves embeds with a size and uses it neither as label nor link', async () => {
+      const resolve = vi.fn(resolveImage);
+      const view = makeView('![[cat.png|300]] and ![[other.png]]', [wikiLinks({ resolve })]);
+      await settle();
+
+      expect(resolve).toHaveBeenCalledWith('cat.png');
+      expect([...view.dom.querySelectorAll<HTMLImageElement>('.cm-atomic-image img')].map((img) => img.getAttribute('src')))
+        .toEqual(['vault://cat.png', 'vault://other.png']);
+      expect(view.dom.querySelector('.cm-atomic-wiki-link')).toBeNull();
+    });
+
+    it('shows the source while the cursor is in it, and keeps the image', async () => {
+      const view = makeView('![[cat.png]]\n', [wikiLinks({ resolve: resolveImage })]);
+      await settle();
+      view.dispatch({ selection: { anchor: 4 } });
+
+      const active = view.dom.querySelector('.cm-atomic-wiki-link-active');
+      expect(active?.textContent).toBe('![[cat.png]]');
+      expect(view.dom.querySelector('.cm-atomic-image img')).not.toBeNull();
+    });
+
+    it('renders embeds of other files as links', async () => {
+      const view = makeView('![[Some Note]]', [wikiLinks({ resolve: resolveImage })]);
+      await settle();
+
+      expect(view.dom.querySelector('.cm-atomic-image')).toBeNull();
+      expect(view.dom.querySelector<HTMLElement>('.cm-atomic-wiki-link')?.textContent).toBe('Some Note');
+    });
+  });
+
   it('reveals a rendered bare link before backspacing through it', () => {
     const doc = 'Before [[missing-target]] after';
     const view = makeView(

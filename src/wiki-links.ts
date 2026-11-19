@@ -1,6 +1,7 @@
 import { autocompletion, type Completion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete';
-import { Prec, RangeSetBuilder, StateEffect, StateField, type EditorState, type Extension, type Text } from '@codemirror/state';
+import { Prec, StateEffect, StateField, type EditorState, type Extension, type Range, type Text } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, WidgetType, keymap, type DecorationSet, type ViewUpdate } from '@codemirror/view';
+import { ImageWidget } from './image-blocks';
 import { readOnlyFacet } from './read-only';
 
 export type WikiLinkStatus = 'resolved' | 'loading' | 'missing' | 'unresolved';
@@ -16,6 +17,13 @@ export interface WikiLinkResolvedTarget {
   target: string;
   label: string;
   status?: Exclude<WikiLinkStatus, 'loading'>;
+  /**
+   * For targets that are images: the URL to load. An embed of such a target
+   * (`![[image.png]]`, also with a size `![[image.png|300]]`) renders as an image
+   * block below its line, like a markdown image; its source shows while the
+   * cursor is in it.
+   */
+  imageUrl?: string;
 }
 
 export interface WikiLinksConfig {
@@ -30,8 +38,10 @@ export interface WikiLinksConfig {
 }
 
 interface ParsedWikiLink {
+  /** Includes the `!` of an embed. */
   from: number;
   to: number;
+  embed: boolean;
   target: string;
   label: string | null;
   labelFrom: number | null;
@@ -124,7 +134,7 @@ class WikiLinkResolverPlugin {
     const readOnly = this.view.state.facet(readOnlyFacet);
     for (const link of links) {
       if (
-        link.label ||
+        (link.label && !link.embed) ||
         (!readOnly && isSelectionInsideLink(this.view.state, link)) ||
         !shouldResolveWikiLink(this.config, link.target) ||
         this.pending.has(link.target) ||
@@ -340,29 +350,42 @@ function buildDecorations(
   resolved: ReadonlyMap<string, WikiLinkResolvedTarget | null>,
   config: WikiLinksConfig,
 ): DecorationSet {
-  const builder = new RangeSetBuilder<Decoration>();
+  // Not a RangeSetBuilder: image embeds add a block widget at the end of the line,
+  // after decorations of later links on that line.
+  const ranges: Range<Decoration>[] = [];
   const links = findWikiLinksInVisibleRanges(state.doc, [{ from: 0, to: state.doc.length }]);
   const readOnly = state.facet(readOnlyFacet);
 
   for (const link of links) {
     if (!isSingleLineRange(state, link.from, link.to)) continue;
 
-    if (!readOnly && isSelectionInsideLink(state, link)) {
-      builder.add(link.from, link.to, Decoration.mark({ class: 'cm-atomic-wiki-link-active' }));
+    const active = !readOnly && isSelectionInsideLink(state, link);
+    const imageUrl = link.embed ? resolved.get(link.target)?.imageUrl : undefined;
+    if (imageUrl) {
+      // An image embed: the image as a block below the line (see image-blocks.ts),
+      // the source only while the cursor is in it.
+      const line = state.doc.lineAt(link.from);
+      ranges.push(
+        Decoration.widget({ widget: new ImageWidget(imageUrl, link.label ?? link.target), block: true, side: 1 }).range(line.to),
+      );
+      ranges.push(Decoration.mark({ class: active ? 'cm-atomic-wiki-link-active' : 'cm-atomic-wiki-link-hidden-syntax' }).range(link.from, link.to));
+      continue;
+    }
+
+    if (active) {
+      ranges.push(Decoration.mark({ class: 'cm-atomic-wiki-link-active' }).range(link.from, link.to));
       continue;
     }
 
     if (link.label && link.labelFrom != null && link.labelTo != null && link.labelFrom < link.labelTo) {
-      builder.add(link.from, link.labelFrom, Decoration.mark({ class: 'cm-atomic-wiki-link-hidden-syntax' }));
-      builder.add(
-        link.labelFrom,
-        link.labelTo,
+      ranges.push(Decoration.mark({ class: 'cm-atomic-wiki-link-hidden-syntax' }).range(link.from, link.labelFrom));
+      ranges.push(
         Decoration.mark({
           class: 'cm-atomic-wiki-link cm-atomic-wiki-link-resolved',
           attributes: { 'data-wiki-link-target': link.target },
-        }),
+        }).range(link.labelFrom, link.labelTo),
       );
-      builder.add(link.labelTo, link.to, Decoration.mark({ class: 'cm-atomic-wiki-link-hidden-syntax' }));
+      ranges.push(Decoration.mark({ class: 'cm-atomic-wiki-link-hidden-syntax' }).range(link.labelTo, link.to));
       continue;
     }
 
@@ -378,18 +401,16 @@ function buildDecorations(
         ? target.status ?? 'resolved'
         : 'missing';
 
-    builder.add(link.from, link.to, Decoration.mark({ class: 'cm-atomic-wiki-link-hidden-syntax' }));
-    builder.add(
-      link.to,
-      link.to,
+    ranges.push(Decoration.mark({ class: 'cm-atomic-wiki-link-hidden-syntax' }).range(link.from, link.to));
+    ranges.push(
       Decoration.widget({
         widget: new WikiLinkWidget(link.target, label, status),
         side: -1,
-      }),
+      }).range(link.to),
     );
   }
 
-  return builder.finish();
+  return Decoration.set(ranges, true);
 }
 
 function shouldResolveWikiLink(config: WikiLinksConfig, target: string): boolean {
@@ -494,9 +515,11 @@ function findWikiLinksInLine(text: string, lineStart: number): ParsedWikiLink[] 
       labelTo = lineStart + open + 2 + pipe + 1 + labelEnd;
     }
 
+    const embed = open > 0 && text[open - 1] === '!';
     links.push({
-      from: lineStart + open,
+      from: lineStart + open - (embed ? 1 : 0),
       to: lineStart + close + 2,
+      embed,
       target,
       label,
       labelFrom,

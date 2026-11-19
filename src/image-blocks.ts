@@ -48,7 +48,7 @@ import { treeGrowthEffect, treeProgressPlugin } from './tree-progress';
 // aspect ratio on mount, so there's no grow-after-mount event.
 const dimensionCache = new Map<string, { w: number; h: number }>();
 
-class ImageWidget extends WidgetType {
+export class ImageWidget extends WidgetType {
   constructor(readonly src: string, readonly alt: string) {
     super();
   }
