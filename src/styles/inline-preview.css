@@ -322,6 +322,14 @@
   padding: 0.35em 0;
 }
 
+/* Rendered HTML block (src/html-blocks.ts) */
+.cm-atomic-html-block {
+  padding: 0.35em 0;
+  cursor: text;
+  /* Not the editor's pre-wrap: line breaks in the HTML aren't text */
+  white-space: normal;
+}
+
 .cm-atomic-image img {
   display: block;
   max-width: 100%;

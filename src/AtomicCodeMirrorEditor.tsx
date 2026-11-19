@@ -50,6 +50,7 @@ import {
 import { frontmatter } from './frontmatter';
 import { frontmatterProperties } from './frontmatter-properties';
 import { imageBlocks } from './image-blocks';
+import { htmlBlocks } from './html-blocks';
 import { highlightMarkdown } from './highlight';
 import { inlinePreview } from './inline-preview';
 import { readOnlyExtension } from './read-only';
@@ -358,6 +359,7 @@ export function AtomicCodeMirrorEditor({
           }),
           frontmatterProperties(),
           imageBlocks(),
+          htmlBlocks(),
           inlinePreview({
             onLinkClick: handleLinkClick,
           }),

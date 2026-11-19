@@ -13,6 +13,7 @@ export { inlinePreview } from './inline-preview';
 export type { InlinePreviewConfig } from './inline-preview';
 export { highlightMarkdown } from './highlight';
 export { imageBlocks } from './image-blocks';
+export { htmlBlocks } from './html-blocks';
 export { tables } from './table-widget';
 export type { TablesConfig } from './table-widget';
 export { frontmatterProperties } from './frontmatter-properties';
