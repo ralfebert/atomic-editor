@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  parseCellInline,
+  cellRanges,
   serializeTable,
   splitRowCells,
 } from '../table-widget';
@@ -34,6 +34,38 @@ describe('splitRowCells', () => {
 
   it('tolerates missing outer pipes', () => {
     expect(splitRowCells('a | b')).toEqual(['a', 'b']);
+  });
+
+  it('keeps an escaped pipe at the end of the row in the cell', () => {
+    expect(splitRowCells('| a | b\\|')).toEqual(['a', 'b\\|']);
+  });
+});
+
+describe('cellRanges', () => {
+  it('are the trimmed contents, offset by the line start', () => {
+    const line = '|  **a** | x\\|y |';
+    const ranges = cellRanges(line, 100);
+    expect(ranges.map(({ from, to }) => line.slice(from - 100, to - 100))).toEqual(['**a**', 'x\\|y']);
+    expect(ranges[0].from).toBe(103);
+  });
+
+  it('put an empty cell after its first space', () => {
+    expect(cellRanges('| a |   | b |')).toEqual([
+      { from: 2, to: 3 },
+      { from: 6, to: 6 },
+      { from: 10, to: 11 },
+    ]);
+    expect(cellRanges('|a||')).toEqual([
+      { from: 1, to: 2 },
+      { from: 3, to: 3 },
+    ]);
+  });
+});
+
+describe('serializeTable alignment', () => {
+  it('writes the alignment of the columns into the delimiter row', () => {
+    const md = serializeTable({ header: ['a', 'b', 'c', 'd'], rows: [], align: ['left', 'center', 'right', null] });
+    expect(md.split('\n')[1]).toBe('| :--- | :---: | ---: | --- |');
   });
 });
 
@@ -87,66 +119,5 @@ describe('serialize → split round-trip', () => {
     expect(back.header).toEqual(['a', 'b']);
     expect(back.rows[0]).toHaveLength(2); // not split into 3
     expect(back.rows[0][0]).toContain('|');
-  });
-});
-
-describe('parseCellInline', () => {
-  it('returns nothing for an empty cell', () => {
-    expect(parseCellInline('')).toEqual([]);
-  });
-
-  it('parses plain text as a single text token', () => {
-    expect(parseCellInline('plain words')).toEqual([
-      { type: 'text', text: 'plain words' },
-    ]);
-  });
-
-  it('parses bold, italic, and strikethrough', () => {
-    expect(parseCellInline('**b**')).toEqual([
-      { type: 'strong', delim: '**', children: [{ type: 'text', text: 'b' }] },
-    ]);
-    expect(parseCellInline('*i*')).toEqual([
-      { type: 'em', delim: '*', children: [{ type: 'text', text: 'i' }] },
-    ]);
-    expect(parseCellInline('~~s~~')).toEqual([
-      { type: 'strike', children: [{ type: 'text', text: 's' }] },
-    ]);
-  });
-
-  it('parses highlight spans', () => {
-    expect(parseCellInline('==glow==')).toEqual([
-      { type: 'highlight', children: [{ type: 'text', text: 'glow' }] },
-    ]);
-  });
-
-  it.each([
-    '===triple===',
-    'a == spaced == marker',
-    '== leading-space==',
-    '==trailing-space ==',
-  ])('leaves invalid highlight delimiters as text: %s', (source) => {
-    expect(parseCellInline(source)).toEqual([{ type: 'text', text: source }]);
-  });
-
-  it('parses a link with its url', () => {
-    expect(parseCellInline('[text](https://example.org)')).toEqual([
-      {
-        type: 'link',
-        url: 'https://example.org',
-        textChildren: [{ type: 'text', text: 'text' }],
-      },
-    ]);
-  });
-
-  it('strips backslash escapes so the delimiter renders literally', () => {
-    expect(parseCellInline('\\*not bold\\*')).toEqual([
-      { type: 'text', text: '*not bold*' },
-    ]);
-  });
-
-  it('does not treat an in-word underscore as emphasis', () => {
-    expect(parseCellInline('snake_case_var')).toEqual([
-      { type: 'text', text: 'snake_case_var' },
-    ]);
   });
 });

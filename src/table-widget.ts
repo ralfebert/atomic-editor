@@ -1,99 +1,115 @@
-import { ensureSyntaxTree, syntaxTree } from '@codemirror/language';
+import { redo, undo } from '@codemirror/commands';
+import { ensureSyntaxTree, language, syntaxTree } from '@codemirror/language';
 import {
+  Annotation,
+  ChangeSet,
   EditorSelection,
+  EditorState,
   Facet,
   Prec,
   StateField,
   Transaction,
-  type EditorState,
+  type ChangeSpec,
   type Extension,
   type Range,
+  type TransactionSpec,
 } from '@codemirror/state';
 import {
   Decoration,
   EditorView,
+  ViewPlugin,
   WidgetType,
   keymap,
   type DecorationSet,
+  type ViewUpdate,
 } from '@codemirror/view';
 import type { SyntaxNode } from '@lezer/common';
-import { matchHighlight } from './highlight';
-import { treeGrowthEffect, treeProgressPlugin } from './tree-progress';
+import type { MarkdownParser } from '@lezer/markdown';
+import { linkIconHitTarget } from './inline-preview';
 import { readOnlyFacet } from './read-only';
+import { treeGrowthEffect, treeProgressPlugin } from './tree-progress';
+import {
+  findWikiLinksInLine,
+  openWikiLinkFromEvent,
+  resolvedWikiLinkTargets,
+  wikiLinkElement,
+  type ParsedWikiLink,
+} from './wiki-links';
 
-// GFM tables as a WYSIWYG block widget.
+// GFM tables as a block widget with full inline markdown in the cells.
 //
-// Strategy: replace the entire Table node in the source with a block
-// Decoration.replace widget. The widget renders an HTML `<table>`
-// whose `<th>` / `<td>` cells are `contenteditable`. Editing flows
-// DOM → source: on every cell `input` event we re-serialize the
-// widget's DOM state to markdown and dispatch a single change that
-// replaces the table's current source range. Source → DOM is handled
-// by the StateField rebuilding a widget from the parsed tree, but
-// crucially our widget's `eq` is structure-only: same row/col count
-// returns true, so CM6 keeps the existing DOM across keystrokes and
-// the caret / focus survive.
+// The Table node's source range is replaced by an HTML `<table>`. A cell
+// shows its markdown rendered from the editor's own parser, the way the
+// live preview shows an inactive line: marks, links, autolinks, code,
+// escapes, wiki links and image embeds (`renderCellContent`).
 //
-// Tab / Shift-Tab move focus between cells. Tab past the last cell
-// appends a new row and focuses its first cell. Backspace/Delete
-// inside a cell uses browser default (per-char). Outside the widget
-// (at the table's atomic boundary), CM6's atomic-range handling
-// deletes the whole table as one unit — matching Obsidian's "table
-// is a unit" feel.
+// Clicking a cell (or moving into it with Tab, Enter or the arrow keys)
+// edits it in an editor of its own, nested in the cell: an EditorView
+// whose document is the cell's source text, with the same language,
+// live preview and wiki links as the main editor (`TablesConfig.
+// cellExtensions`). Its changes go into the main document right away,
+// shifted to the cell's position; changes of the main document in the
+// cell from elsewhere (undo, a reload) go back into it. Undo and redo in
+// the cell run the main editor's history. A typed or pasted `|` is
+// escaped, line breaks become spaces, so the row stays intact.
 //
-// Scope cuts deliberately left out of v1:
-//   - Column alignment (`:---`, `---:`, `:---:`) — parsed but dropped;
-//     all cells render left-aligned.
-//   - Rich content inside cells (markdown marks, links, etc.).
-//   - Context-menu operations (add/remove row/column, sort).
-//   - Multi-line cell content.
-// These are incremental, non-architectural adds; they can land later
-// without changing the widget's core shape.
+// The widget's DOM survives edits as long as the table's shape stays the
+// same (`updateDOM`), which keeps the cell editor alive while typing.
+// Adding or removing rows and columns (Tab past the last cell, the
+// context menu) rebuilds the table.
 
 // ---- model / parse / serialize --------------------------------------
+
+type Alignment = 'left' | 'center' | 'right' | null;
 
 interface TableModel {
   header: string[];
   rows: string[][];
+  /** Per column, from the delimiter row. */
+  align?: Alignment[];
 }
 
-function collectCells(state: EditorState, rowNode: SyntaxNode): string[] {
-  // Split the row's raw line on unescaped `|` rather than collecting
-  // lezer `TableCell` nodes. lezer emits NO `TableCell` for an empty
-  // cell, so a node-based count silently drops blank columns — which
-  // is exactly what "Insert column left/right" creates. Counting cells
-  // from the pipe-delimited text keeps blank columns (and their
-  // positions) intact through the parse → serialize round-trip.
-  return splitRowCells(state.doc.lineAt(rowNode.from).text);
-}
+/**
+ * The source range of each cell's content in a row line: trimmed, without
+ * the pipes; an empty cell is an empty range after its first space. A
+ * backslash escapes the next character (`\|` is a pipe in the cell).
+ */
+export function cellRanges(line: string, lineFrom = 0): { from: number; to: number }[] {
+  let start = line.length - line.trimStart().length;
+  let end = line.trimEnd().length;
+  if (line[start] === '|') start++;
+  if (end > start && line[end - 1] === '|' && line[end - 2] !== '\\') end--;
 
-export function splitRowCells(line: string): string[] {
-  let s = line.trim();
-  // Strip the optional outer pipes so they don't yield phantom empty
-  // leading/trailing cells.
-  if (s.startsWith('|')) s = s.slice(1);
-  if (s.endsWith('|')) s = s.slice(0, -1);
-
-  const cells: string[] = [];
-  let buf = '';
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    // A backslash escapes the next char (e.g. `\|` is a literal pipe in
-    // a GFM cell) — keep both and don't treat the pipe as a separator.
-    if (ch === '\\' && i + 1 < s.length) {
-      buf += ch + s[i + 1];
+  const ranges: { from: number; to: number }[] = [];
+  let cellStart = start;
+  for (let i = start; ; i++) {
+    if (i < end && line[i] === '\\') {
       i++;
       continue;
     }
-    if (ch === '|') {
-      cells.push(buf.trim());
-      buf = '';
-      continue;
+    if (i >= end || line[i] === '|') {
+      const cellEnd = Math.min(i, end);
+      let from = cellStart;
+      let to = cellEnd;
+      while (from < to && /\s/.test(line[from])) from++;
+      while (to > from && /\s/.test(line[to - 1])) to--;
+      if (from === to) from = to = Math.min(cellStart + (line[cellStart] === ' ' ? 1 : 0), cellEnd);
+      ranges.push({ from: lineFrom + from, to: lineFrom + to });
+      if (i >= end) break;
+      cellStart = i + 1;
     }
-    buf += ch;
   }
-  cells.push(buf.trim());
-  return cells;
+  return ranges;
+}
+
+export function splitRowCells(line: string): string[] {
+  return cellRanges(line).map(({ from, to }) => line.slice(from, to));
+}
+
+function alignment(delimiter: string): Alignment {
+  const left = delimiter.startsWith(':');
+  const right = delimiter.endsWith(':');
+  return left && right ? 'center' : right ? 'right' : left ? 'left' : null;
 }
 
 function parseTable(state: EditorState, tableNode: SyntaxNode): TableModel | null {
@@ -104,32 +120,39 @@ function parseTable(state: EditorState, tableNode: SyntaxNode): TableModel | nul
   if (!cursor.firstChild()) return null;
 
   do {
+    // Cells from the row's text rather than lezer's `TableCell` nodes:
+    // lezer emits no node for an empty cell.
+    const line = state.doc.lineAt(cursor.from).text;
     if (cursor.name === 'TableHeader') {
-      header.push(...collectCells(state, cursor.node));
+      header.push(...splitRowCells(line));
     } else if (cursor.name === 'TableRow') {
-      rows.push(collectCells(state, cursor.node));
+      rows.push(splitRowCells(line));
     }
-    // TableDelimiter (per-row `|` and whole-line `|---|---|`) is ignored.
   } while (cursor.nextSibling());
 
   if (header.length === 0) return null;
-  return { header, rows };
+  const headerLine = state.doc.lineAt(tableNode.from);
+  const align = headerLine.number < state.doc.lines
+    ? splitRowCells(state.doc.line(headerLine.number + 1).text).map(alignment)
+    : [];
+  return { header, rows, align };
 }
 
 // Escape cell content so it can't break the row's GFM structure: an
 // unescaped `|` would split the cell into two columns, and a stray
-// newline would terminate the table. A pipe that's already escaped
-// (`\|` — e.g. round-tripping content the parser handed us) is left
-// alone so serialize is idempotent.
+// newline would terminate the table. A pipe that's already escaped is
+// left alone so serialize is idempotent.
 function escapeCell(text: string): string {
   return text.replace(/\r?\n/g, ' ').replace(/(?<!\\)\|/g, '\\|');
 }
+
+const DELIMITER: Record<string, string> = { left: ':---', center: ':---:', right: '---:' };
 
 export function serializeTable(model: TableModel): string {
   const columnCount = model.header.length;
   const lines: string[] = [];
   lines.push('| ' + model.header.map(escapeCell).join(' | ') + ' |');
-  lines.push('| ' + model.header.map(() => '---').join(' | ') + ' |');
+  lines.push('| ' + model.header.map((_, c) => DELIMITER[model.align?.[c] ?? ''] ?? '---').join(' | ') + ' |');
   for (const row of model.rows) {
     const padded: string[] = [];
     for (let c = 0; c < columnCount; c++) padded.push(escapeCell(row[c] ?? ''));
@@ -138,479 +161,269 @@ export function serializeTable(model: TableModel): string {
   return lines.join('\n');
 }
 
-function readModelFromDom(wrap: HTMLElement): TableModel {
-  const header = Array.from(wrap.querySelectorAll<HTMLElement>('thead th')).map(
-    readCellSource,
+/** The cell texts row by row, rows padded to the header's width. */
+function cellTexts(model: TableModel): string[] {
+  return [
+    ...model.header,
+    ...model.rows.flatMap((row) => model.header.map((_, c) => row[c] ?? '')),
+  ];
+}
+
+function sameModel(a: TableModel, b: TableModel): boolean {
+  const textsA = cellTexts(a);
+  const textsB = cellTexts(b);
+  return (
+    a.rows.length === b.rows.length &&
+    a.header.length === b.header.length &&
+    textsA.every((text, i) => text === textsB[i]) &&
+    a.header.every((_, c) => (a.align?.[c] ?? null) === (b.align?.[c] ?? null))
   );
-  const rows = Array.from(wrap.querySelectorAll<HTMLElement>('tbody tr')).map(
-    (tr) =>
-      Array.from(tr.querySelectorAll<HTMLElement>('td')).map(readCellSource),
-  );
-  return { header, rows };
 }
 
-// A cell's raw markdown lives in `dataset.raw` — the source of truth
-// that `readModelFromDom` reads when serializing the table back to
-// markdown. The inner `.cm-atomic-table-cell-source` element displays
-// an escape-stripped view of that raw text so RSS-ingested cells
-// don't show `\.` / `\(` / `\-` style literal backslashes in the
-// reader; the input handler pulls innerText back to dataset.raw on
-// every keystroke (any escapes the user types get preserved there,
-// but won't round-trip back through stripEscapes on re-render —
-// acceptable tradeoff because the escapes are typically ingestion
-// artifacts users don't want to preserve anyway).
-function readCellSource(cell: HTMLElement): string {
-  return (cell.dataset.raw ?? '').trim();
+// ---- rendering cells -------------------------------------------------
+
+/**
+ * Block syntax the cell editors' parser leaves out: a cell's text is one
+ * paragraph of inline markdown (for `markdown({ extensions: [{ remove }] })`).
+ */
+export const TABLE_CELL_BLOCK_SYNTAX = [
+  'LinkReference',
+  'IndentedCode',
+  'FencedCode',
+  'Blockquote',
+  'HorizontalRule',
+  'BulletList',
+  'OrderedList',
+  'ATXHeading',
+  'HTMLBlock',
+  'SetextHeading',
+  'Table',
+  'TaskList',
+  'Frontmatter',
+];
+
+const cellParsers = new WeakMap<object, MarkdownParser>();
+
+/** The editor's markdown parser without block syntax. */
+function cellParser(state: EditorState): MarkdownParser | null {
+  const parser = state.facet(language)?.parser as MarkdownParser | undefined;
+  if (!parser || !('blockParsers' in parser)) return null;
+  let cell = cellParsers.get(parser);
+  if (!cell) {
+    cell = parser.configure({ remove: TABLE_CELL_BLOCK_SYNTAX });
+    cellParsers.set(parser, cell);
+  }
+  return cell;
 }
 
-function getCellSource(cell: HTMLElement): HTMLElement | null {
-  return cell.querySelector<HTMLElement>('.cm-atomic-table-cell-source');
+/**
+ * A cell's text as GFM parses it inline (`\|` is a `|`), and for each of
+ * its characters (and its end) the offset in the cell's source.
+ */
+function cellText(raw: string): { text: string; offsets: number[] } {
+  let text = '';
+  const offsets: number[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === '\\' && raw[i + 1] === '|') i++;
+    offsets.push(i);
+    text += raw[i];
+  }
+  offsets.push(raw.length);
+  return { text, offsets };
 }
 
-// ---- inline-mark parsing for cell source --------------------------------
+const MARK_CLASS: Record<string, string> = {
+  StrongEmphasis: 'cm-atomic-strong',
+  Emphasis: 'cm-atomic-em',
+  InlineCode: 'cm-atomic-inline-code',
+  Strikethrough: 'cm-atomic-strike',
+  Highlight: 'cm-atomic-highlight',
+};
 
-// Cells render a subset of inline markdown — bold, italic, strikethrough,
-// highlight, and links. No code spans (the `|` inside a backtick would silently
-// break row parsing), no lists/blocks (cells are single-line by
-// construction), no images (handled by the separate cell-preview strip).
-//
-// The parser is recursive so `**[text](url)**` nests cleanly, but each
-// mark is a straightforward delimiter pair. Highlights share their
-// delimiter/flanking rules with the main markdown parser so the same
-// source renders consistently inside and outside tables.
+const HIDDEN_SYNTAX = new Set([
+  'EmphasisMark',
+  'CodeMark',
+  'StrikethroughMark',
+  'HighlightMark',
+  'LinkMark',
+  'LinkTitle',
+  'LinkLabel',
+]);
 
-type CellToken =
-  | { type: 'text'; text: string }
-  | { type: 'strong'; delim: '**' | '__'; children: CellToken[] }
-  | { type: 'em'; delim: '*' | '_'; children: CellToken[] }
-  | { type: 'strike'; children: CellToken[] }
-  | { type: 'highlight'; children: CellToken[] }
-  | { type: 'link'; textChildren: CellToken[]; url: string };
+function decodeEntity(entity: string): string {
+  const textarea = document.createElement('textarea');
+  textarea.innerHTML = entity;
+  return textarea.value;
+}
 
-export function parseCellInline(raw: string): CellToken[] {
-  const tokens: CellToken[] = [];
-  let textBuf = '';
-  let i = 0;
+/**
+ * A cell's markdown rendered like the live preview shows an inactive line,
+ * from the editor's own parser. Text runs carry `data-t` (their offset in
+ * the cell text), other elements `data-start`, so a point maps back to the
+ * source.
+ */
+export function renderCellContent(view: EditorView, raw: string): DocumentFragment {
+  const { text } = cellText(raw);
+  const out = document.createDocumentFragment();
+  const parser = cellParser(view.state);
+  const wikiLinks = findWikiLinksInLine(text, 0);
 
-  const flushText = () => {
-    if (textBuf.length) {
-      tokens.push({ type: 'text', text: textBuf });
-      textBuf = '';
+  const element = <K extends keyof HTMLElementTagNameMap>(tag: K, className: string, start: number) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    node.dataset.start = String(start);
+    return node;
+  };
+  const run = (from: number, to: number, parent: Node) => {
+    if (from >= to) return;
+    const span = document.createElement('span');
+    span.dataset.t = String(from);
+    span.textContent = text.slice(from, to);
+    parent.appendChild(span);
+  };
+  const wikiLink = (link: ParsedWikiLink, parent: Node) => {
+    const node = wikiLinkElement(view, link);
+    if (!node) return run(link.from, link.to, parent);
+    node.dataset.start = String(link.from);
+    parent.appendChild(node);
+  };
+
+  // The node's children and the wiki links at this level (those not
+  // inside a single child), in order, with the text between them. Lezer
+  // reads the brackets of a wiki link as a link or image (`![[a.png]]`):
+  // those don't count as containing it.
+  const children = (node: SyntaxNode | null, from: number, to: number, parent: Node) => {
+    const nodes: SyntaxNode[] = [];
+    for (let child = node?.firstChild ?? null; child; child = child.nextSibling) {
+      if (child.to > from && child.from < to) nodes.push(child);
+    }
+    const contains = (n: SyntaxNode, link: ParsedWikiLink) =>
+      n.from <= link.from && link.to <= n.to && n.name !== 'Link' && n.name !== 'Image';
+    const links = wikiLinks.filter(
+      (link) => link.from >= from && link.to <= to && !nodes.some((n) => contains(n, link)),
+    );
+    const items: { from: number; to: number; node?: SyntaxNode; link?: ParsedWikiLink }[] = [
+      ...nodes
+        .filter((n) => !links.some((link) => n.from < link.to && link.from < n.to))
+        .map((n) => ({ from: n.from, to: n.to, node: n })),
+      ...links.map((link) => ({ from: link.from, to: link.to, link })),
+    ].sort((a, b) => a.from - b.from);
+
+    let pos = from;
+    for (const item of items) {
+      run(pos, item.from, parent);
+      if (item.link) wikiLink(item.link, parent);
+      else if (item.node) render(item.node, parent);
+      pos = Math.max(pos, item.to);
+    }
+    run(pos, to, parent);
+  };
+
+  const render = (node: SyntaxNode, parent: Node) => {
+    const name = node.name;
+    if (HIDDEN_SYNTAX.has(name)) return;
+    const markClass = MARK_CLASS[name];
+    if (markClass) {
+      const span = element('span', markClass, node.from);
+      children(node, node.from, node.to, span);
+      parent.appendChild(span);
+      return;
+    }
+    switch (name) {
+      case 'Link': {
+        const marks = node.getChildren('LinkMark');
+        const close = marks.find((mark) => text[mark.from] === ']');
+        if (!marks[0] || !close) return run(node.from, node.to, parent);
+        const url = node.getChildren('URL').find((u) => u.from >= close.to);
+        const span = element('span', url ? 'cm-atomic-link' : '', node.from);
+        if (url) span.dataset.url = text.slice(url.from, url.to);
+        children(node, marks[0].to, close.from, span);
+        parent.appendChild(span);
+        return;
+      }
+      case 'URL':
+      case 'Autolink': {
+        const url = name === 'URL' ? node : node.getChild('URL');
+        if (!url) return run(node.from, node.to, parent);
+        const span = element('span', 'cm-atomic-link', node.from);
+        span.dataset.url = text.slice(url.from, url.to);
+        run(url.from, url.to, span);
+        parent.appendChild(span);
+        return;
+      }
+      case 'Image': {
+        const url = node.getChild('URL');
+        const marks = node.getChildren('LinkMark');
+        if (!url || marks.length < 2) return run(node.from, node.to, parent);
+        const image = element('img', 'cm-atomic-table-cell-image', node.from);
+        image.src = text.slice(url.from, url.to);
+        image.alt = text.slice(marks[0].to, marks[1].from);
+        parent.appendChild(image);
+        return;
+      }
+      case 'Escape':
+        return run(node.from + 1, node.to, parent);
+      case 'Entity': {
+        const span = element('span', '', node.from);
+        span.textContent = decodeEntity(text.slice(node.from, node.to));
+        parent.appendChild(span);
+        return;
+      }
+      case 'HTMLTag':
+        // `<br>` is how GFM tables break lines in a cell.
+        if (/^<br\s*\/?>$/i.test(text.slice(node.from, node.to))) {
+          parent.appendChild(element('br', '', node.from));
+          return;
+        }
+        return run(node.from, node.to, parent);
+      default:
+        children(node, node.from, node.to, parent);
     }
   };
 
-  while (i < raw.length) {
-    // CommonMark backslash escape — the following char is emitted
-    // literally and can't open/close a mark. Pair is consumed.
-    if (raw[i] === '\\' && i + 1 < raw.length && /[!-/:-@[-`{-~]/.test(raw[i + 1])) {
-      textBuf += raw[i + 1];
-      i += 2;
-      continue;
-    }
-
-    const match = matchCellMarkAt(raw, i);
-    if (match) {
-      flushText();
-      tokens.push(match.token);
-      i = match.end;
-      continue;
-    }
-
-    textBuf += raw[i];
-    i++;
-  }
-
-  flushText();
-  return tokens;
+  if (parser) children(parser.parse(text).topNode, 0, text.length, out);
+  else children(null, 0, text.length, out);
+  return out;
 }
 
-function matchCellMarkAt(
-  raw: string,
-  from: number,
-): { token: CellToken; end: number } | null {
-  const rest = raw.slice(from);
-
-  // Bold with `**` or `__` — greedy on the outside, lazy on the
-  // content so we catch the nearest closer.
-  let m = rest.match(/^\*\*([\s\S]+?)\*\*/);
-  if (m) {
-    return {
-      token: { type: 'strong', delim: '**', children: parseCellInline(m[1]) },
-      end: from + m[0].length,
-    };
-  }
-  m = rest.match(/^__([\s\S]+?)__/);
-  if (m) {
-    return {
-      token: { type: 'strong', delim: '__', children: parseCellInline(m[1]) },
-      end: from + m[0].length,
-    };
-  }
-
-  // Strikethrough.
-  m = rest.match(/^~~([\s\S]+?)~~/);
-  if (m) {
-    return {
-      token: { type: 'strike', children: parseCellInline(m[1]) },
-      end: from + m[0].length,
-    };
-  }
-
-  // Highlight. Keep exact-delimiter and whitespace rules aligned with
-  // the main Lezer extension.
-  const highlight = matchHighlight(raw, from);
-  if (highlight) {
-    return {
-      token: {
-        type: 'highlight',
-        children: parseCellInline(
-          raw.slice(highlight.contentFrom, highlight.contentTo),
-        ),
-      },
-      end: highlight.end,
-    };
-  }
-
-  // Link `[text](url)`. Reject empty text / url via `+` quantifiers.
-  // `]` and `)` can't appear unescaped inside their respective fields.
-  m = rest.match(/^\[([^\]\n]+)\]\(([^\s)"'\n]+)\)/);
-  if (m) {
-    return {
-      token: {
-        type: 'link',
-        textChildren: parseCellInline(m[1]),
-        url: m[2],
-      },
-      end: from + m[0].length,
-    };
-  }
-
-  // Italic with `*`. Reject a leading `*` (that would have matched
-  // the bold regex above; this guards against pathological inputs
-  // like `***` that slip through).
-  m = rest.match(/^\*([^*\n]+?)\*/);
-  if (m) {
-    return {
-      token: { type: 'em', delim: '*', children: parseCellInline(m[1]) },
-      end: from + m[0].length,
-    };
-  }
-
-  // Italic with `_`. Avoid triggering inside words like `snake_case`
-  // by requiring the char before `_` to not be a word character.
-  // (Fallback to true when `_` is at start-of-input.)
-  const prev = from > 0 ? raw[from - 1] : '';
-  if (!/\w/.test(prev)) {
-    m = rest.match(/^_([^_\n]+?)_/);
-    if (m) {
-      return {
-        token: { type: 'em', delim: '_', children: parseCellInline(m[1]) },
-        end: from + m[0].length,
-      };
-    }
-  }
-
-  return null;
+/** The offset in a cell's source at a point in its rendered content (the end if it isn't on text). */
+function sourceOffsetAt(cell: HTMLElement, x: number, y: number): number {
+  const raw = cell.dataset.raw ?? '';
+  const { offsets } = cellText(raw);
+  const caret = document.caretRangeFromPoint?.(x, y);
+  const node = caret?.startContainer;
+  const element = node?.nodeType === Node.TEXT_NODE ? node.parentElement : null;
+  const located = element?.closest<HTMLElement>('[data-t], [data-start]');
+  if (!caret || !located || !cell.contains(located)) return raw.length;
+  const t = located.dataset.t != null && located === element
+    ? Number(located.dataset.t) + caret.startOffset
+    : Number(located.dataset.start);
+  return offsets[Math.min(t, offsets.length - 1)];
 }
 
-// Build the decorated DOM for a cell's source. The parser strips
-// CommonMark backslash escapes inline (so `\*` emits a literal `*`
-// text node); the fragment's `textContent` equals the escape-stripped
-// raw. The cell's input handler reads `textContent` to update
-// `dataset.raw` — round-trip is one-way for escapes (same as the
-// pre-markdown-in-cells behavior), but fully preserves every inline
-// mark delimiter because those live in `display: none` spans inside
-// the DOM rather than being derived on serialize.
-function buildCellSourceDom(raw: string): DocumentFragment {
-  const frag = document.createDocumentFragment();
-  const tokens = parseCellInline(raw);
-  for (const tok of tokens) frag.appendChild(renderCellToken(tok));
-  return frag;
+function contentOf(cell: HTMLElement): HTMLElement | null {
+  return cell.querySelector<HTMLElement>(':scope > .cm-atomic-table-cell-content');
 }
 
-function renderCellToken(tok: CellToken): Node {
-  if (tok.type === 'text') {
-    return document.createTextNode(tok.text);
-  }
-
-  if (tok.type === 'strong') {
-    const wrap = document.createElement('span');
-    wrap.className = 'cm-atomic-strong-wrap';
-    wrap.appendChild(makeCellMark(tok.delim));
-    const inner = document.createElement('span');
-    inner.className = 'cm-atomic-strong';
-    inner.appendChild(renderTokensTo(tok.children));
-    wrap.appendChild(inner);
-    wrap.appendChild(makeCellMark(tok.delim));
-    return wrap;
-  }
-
-  if (tok.type === 'em') {
-    const wrap = document.createElement('span');
-    wrap.className = 'cm-atomic-em-wrap';
-    wrap.appendChild(makeCellMark(tok.delim));
-    const inner = document.createElement('span');
-    inner.className = 'cm-atomic-em';
-    inner.appendChild(renderTokensTo(tok.children));
-    wrap.appendChild(inner);
-    wrap.appendChild(makeCellMark(tok.delim));
-    return wrap;
-  }
-
-  if (tok.type === 'strike') {
-    const wrap = document.createElement('span');
-    wrap.className = 'cm-atomic-strike-wrap';
-    wrap.appendChild(makeCellMark('~~'));
-    const inner = document.createElement('span');
-    inner.className = 'cm-atomic-strike';
-    inner.appendChild(renderTokensTo(tok.children));
-    wrap.appendChild(inner);
-    wrap.appendChild(makeCellMark('~~'));
-    return wrap;
-  }
-
-  if (tok.type === 'highlight') {
-    const wrap = document.createElement('span');
-    wrap.className = 'cm-atomic-highlight-wrap';
-    wrap.appendChild(makeCellMark('=='));
-    const inner = document.createElement('span');
-    inner.className = 'cm-atomic-highlight';
-    inner.appendChild(renderTokensTo(tok.children));
-    wrap.appendChild(inner);
-    wrap.appendChild(makeCellMark('=='));
-    return wrap;
-  }
-
-  // Link. Shape mirrors the outer-editor markup: `.cm-atomic-link` on
-  // the visible text (picks up link color + external-link icon via
-  // `::after`), faint marks for `[`, `]`, `(`, URL, `)`, and highlight
-  // uses the same decorated wrapper pattern as the main editor.
-  // `data-url`
-  // lets the cell-source click handler open the right URL without
-  // re-parsing.
-  const wrap = document.createElement('span');
-  wrap.className = 'cm-atomic-link-wrap';
-  wrap.dataset.url = tok.url;
-  wrap.appendChild(makeCellMark('['));
-  const inner = document.createElement('span');
-  inner.className = 'cm-atomic-link';
-  inner.appendChild(renderTokensTo(tok.textChildren));
-  wrap.appendChild(inner);
-  wrap.appendChild(makeCellMark(']'));
-  wrap.appendChild(makeCellMark('('));
-  const urlMark = makeCellMark(tok.url);
-  urlMark.classList.add('cm-atomic-link-url');
-  wrap.appendChild(urlMark);
-  wrap.appendChild(makeCellMark(')'));
-  // Real, clickable external-link icon. A CSS `::after` pseudo can't
-  // receive a click (no event target), so the icon is its own
-  // non-editable element; the source's delegated click handler opens
-  // the URL. `contenteditable=false` keeps it out of caret navigation
-  // and out of the cell's serialized text.
-  const icon = document.createElement('span');
-  icon.className = 'cm-atomic-link-icon';
-  icon.contentEditable = 'false';
-  icon.setAttribute('aria-hidden', 'true');
-  wrap.appendChild(icon);
-  return wrap;
+function renderStatic(view: EditorView, cell: HTMLElement): void {
+  contentOf(cell)?.replaceChildren(renderCellContent(view, cell.dataset.raw ?? ''));
 }
 
-function renderTokensTo(tokens: CellToken[]): DocumentFragment {
-  const frag = document.createDocumentFragment();
-  for (const tok of tokens) frag.appendChild(renderCellToken(tok));
-  return frag;
-}
-
-function makeCellMark(text: string): HTMLElement {
-  const el = document.createElement('span');
-  el.className = 'cm-atomic-mark';
-  el.textContent = text;
-  return el;
-}
-
-// Render a cell source element in its decorated form. Safe to call
-// multiple times — overwrites whatever was there.
-//
-// Marks start collapsed: all `.cm-atomic-mark` descendants (delimiters
-// like `**`, `_`, `~~`, `[`, `]`, `(`, `)`, and URL text) are hidden
-// via CSS by default. When the caret enters a mark wrap, JS adds an
-// `active` class that reveals that wrap's delimiters — mirroring the
-// outer editor's cursor-inside-link unfold for every inline mark.
-function renderCellSourceDecorated(source: HTMLElement): void {
-  const raw = source.parentElement?.dataset.raw ?? '';
-  source.replaceChildren(buildCellSourceDom(raw));
-}
-
-// Caret utilities — encode positions as character offsets within the
-// element's textContent so we can survive the full-DOM re-render that
-// follows every keystroke (new marks need to decorate immediately;
-// the whole tree rebuilds from scratch).
-
-function getCaretCharOffset(container: HTMLElement): number | null {
-  const selection = container.ownerDocument?.defaultView?.getSelection();
-  if (!selection || selection.rangeCount === 0) return null;
-  const range = selection.getRangeAt(0);
-  if (!container.contains(range.startContainer)) return null;
-  const pre = range.cloneRange();
-  pre.selectNodeContents(container);
-  pre.setEnd(range.startContainer, range.startOffset);
-  return pre.toString().length;
-}
-
-function setCaretCharOffset(container: HTMLElement, offset: number): void {
-  const doc = container.ownerDocument;
-  if (!doc) return;
-  const walker = doc.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-  let remaining = offset;
-  let target: Text | null = null;
-  let targetOffset = 0;
-  let node = walker.nextNode() as Text | null;
-  while (node) {
-    const len = node.data.length;
-    if (remaining <= len) {
-      target = node;
-      targetOffset = remaining;
-      break;
-    }
-    remaining -= len;
-    node = walker.nextNode() as Text | null;
-  }
-  const selection = doc.defaultView?.getSelection();
-  if (!selection) return;
-  const range = doc.createRange();
-  if (target) {
-    range.setStart(target, targetOffset);
-  } else {
-    // Offset past the end — place caret at the container's end.
-    range.selectNodeContents(container);
-    range.collapse(false);
-  }
-  range.collapse(true);
-  selection.removeAllRanges();
-  selection.addRange(range);
-}
-
-const MARK_WRAP_CLASSES = [
-  'cm-atomic-strong-wrap',
-  'cm-atomic-em-wrap',
-  'cm-atomic-strike-wrap',
-  'cm-atomic-link-wrap',
-];
-
-function isMarkWrap(el: Element): boolean {
-  for (const c of MARK_WRAP_CLASSES) if (el.classList.contains(c)) return true;
-  return false;
-}
-
-// Reveal the delimiters of whatever mark wrap(s) contain the caret,
-// and collapse every other wrap in this cell. Walks from the caret
-// anchor up to the source element, flagging every ancestor mark wrap
-// so nested marks (bold-containing-italic) all reveal together — the
-// user sees the full structure around their caret.
-function updateActiveMarkForSource(source: HTMLElement): void {
-  // Clear existing `active` classes within this cell only — other
-  // cells track their own state via their own focus lifecycle.
-  for (const el of source.querySelectorAll('.active')) {
-    el.classList.remove('active');
-  }
-
-  const doc = source.ownerDocument;
-  if (!doc) return;
-  const selection = doc.defaultView?.getSelection();
-  if (!selection || selection.rangeCount === 0) return;
-  const anchor = selection.anchorNode;
-  if (!anchor || !source.contains(anchor)) return;
-
-  let node: Node | null = anchor;
-  while (node && node !== source) {
-    if (node instanceof Element && isMarkWrap(node)) {
-      node.classList.add('active');
-    }
-    node = node.parentNode;
-  }
-}
-
-function clearActiveMarksInSource(source: HTMLElement): void {
-  for (const el of source.querySelectorAll('.active')) {
-    el.classList.remove('active');
-  }
-}
-
-interface CellImage {
-  src: string;
-  alt: string;
-}
-
-// Scan raw markdown for `![alt](url)` occurrences. The regex bans `]`
-// inside the alt and whitespace inside the URL so we fail closed on
-// malformed sources rather than embedding a broken preview.
-function extractCellImages(text: string): CellImage[] {
-  const imgs: CellImage[] = [];
-  const re = /!\[([^\]]*)\]\(([^\s)"']+)(?:\s+["'][^)]*["'])?\)/g;
-  for (const match of text.matchAll(re)) {
-    imgs.push({ alt: match[1] || '', src: match[2] });
-  }
-  return imgs;
-}
-
-// Refresh (or remove) the image-preview strip that sits below the
-// source line. Mirrors how images render outside tables: the
-// `![alt](url)` markdown is the source of truth, but on an inactive
-// cell (no focus inside) the raw source hides and only the rendered
-// image remains visible. `data-has-image` flips on for that CSS hook.
-function refreshCellPreview(cell: HTMLElement): void {
-  const existing = cell.querySelector<HTMLElement>('.cm-atomic-table-cell-preview');
-  if (existing) existing.remove();
-
-  const text = cell.dataset.raw ?? '';
-  const imgs = extractCellImages(text);
-  if (imgs.length === 0) {
-    delete cell.dataset.hasImage;
-    return;
-  }
-  cell.dataset.hasImage = 'true';
-
-  const preview = document.createElement('div');
-  preview.className = 'cm-atomic-table-cell-preview';
-  // Preview is visual only — no caret, no contenteditable scope.
-  // Keeping it out of contenteditable also means clicking the image
-  // won't create a phantom caret position at the preview boundary.
-  preview.contentEditable = 'false';
-
-  for (const { src, alt } of imgs) {
-    const img = document.createElement('img');
-    img.src = src;
-    img.alt = alt;
-    img.loading = 'lazy';
-    img.className = 'cm-atomic-table-cell-image';
-    // Clicking the image puts the caret in the source text so the
-    // user can edit the underlying markdown — same affordance as
-    // clicking a block-level image outside a table.
-    img.addEventListener('pointerdown', (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      const source = getCellSource(cell);
-      if (!source) return;
-      source.focus();
-      placeCaretAtEnd(source);
-    });
-    preview.appendChild(img);
-  }
-
-  cell.appendChild(preview);
-}
-
-// ---- position resolution --------------------------------------------
+// ---- positions --------------------------------------------------------
 
 // posAtDOM on a block-replace widget returns the start of the replaced
 // range. Walk the tree from there to find the enclosing Table node so
-// our dispatch targets the current range (positions shift as the user
-// types — we can't rely on the from/to captured at widget creation).
+// we target the current range (positions shift as the user types).
 function findCurrentTableRange(
   view: EditorView,
   dom: HTMLElement,
 ): { from: number; to: number } | null {
-  const pos = view.posAtDOM(dom);
+  let pos: number;
+  try {
+    pos = view.posAtDOM(dom);
+  } catch {
+    return null;
+  }
   if (pos < 0) return null;
   const tree = syntaxTree(view.state);
   let node: SyntaxNode | null = tree.resolveInner(pos, 1);
@@ -618,8 +431,7 @@ function findCurrentTableRange(
   if (node) return { from: node.from, to: node.to };
 
   // Fallback: scan for the nearest Table node containing or starting
-  // at pos. Rare — resolveInner + parent walk handles almost every
-  // case — but guards against parser edge cases.
+  // at pos.
   let found: SyntaxNode | null = null;
   tree.iterate({
     enter: (n) => {
@@ -634,276 +446,9 @@ function findCurrentTableRange(
   return null;
 }
 
-// ---- DOM helpers ----------------------------------------------------
-
-function placeCaretAtEnd(el: HTMLElement): void {
-  const range = document.createRange();
-  range.selectNodeContents(el);
-  range.collapse(false);
-  const sel = window.getSelection();
-  if (!sel) return;
-  sel.removeAllRanges();
-  sel.addRange(range);
-}
-
 function getAllCells(wrap: HTMLElement): HTMLElement[] {
   return Array.from(wrap.querySelectorAll<HTMLElement>('th, td'));
 }
-
-// ---- widget ---------------------------------------------------------
-
-class TableWidget extends WidgetType {
-  constructor(readonly model: TableModel, readonly readOnly: boolean) {
-    super();
-  }
-
-  // Structure-only equality. Typing in a cell produces a new
-  // TableWidget with the same dimensions but different cell contents.
-  // Returning true here means CM6 keeps the existing DOM instead of
-  // calling `toDOM` again — which is what lets the caret survive
-  // across the per-keystroke dispatch cycle.
-  //
-  // `readOnly` is part of the identity: cells are built editable or
-  // inert at `toDOM` time, so a reading-mode toggle must force a fresh
-  // DOM rather than reusing the stale (editable) one.
-  eq(other: TableWidget): boolean {
-    if (other.readOnly !== this.readOnly) return false;
-    if (other.model.header.length !== this.model.header.length) return false;
-    if (other.model.rows.length !== this.model.rows.length) return false;
-    return true;
-  }
-
-  toDOM(view: EditorView): HTMLElement {
-    const wrap = document.createElement('div');
-    wrap.className = 'cm-atomic-table';
-
-    const table = document.createElement('table');
-    wrap.appendChild(table);
-
-    const thead = document.createElement('thead');
-    const headerRow = document.createElement('tr');
-    for (const text of this.model.header) {
-      headerRow.appendChild(makeCell('th', text, view));
-    }
-    thead.appendChild(headerRow);
-    table.appendChild(thead);
-
-    const tbody = document.createElement('tbody');
-    const colCount = this.model.header.length;
-    for (const row of this.model.rows) {
-      const tr = document.createElement('tr');
-      for (let c = 0; c < colCount; c++) {
-        tr.appendChild(makeCell('td', row[c] ?? '', view));
-      }
-      tbody.appendChild(tr);
-    }
-    table.appendChild(tbody);
-
-    return wrap;
-  }
-
-  // All cell interactions are handled by the listeners we attach in
-  // `makeCell`; tell CM6 to stay out of events within the widget so
-  // its own selection/click logic doesn't compete with contenteditable.
-  ignoreEvent(): boolean {
-    return true;
-  }
-}
-
-function makeCell(
-  tag: 'th' | 'td',
-  text: string,
-  view: EditorView,
-): HTMLElement {
-  const cell = document.createElement(tag);
-  cell.dataset.raw = text;
-
-  // The cell itself is not contenteditable — only the inner source
-  // element is. This keeps the image preview strictly visual (no
-  // phantom caret positions around images) while the source text
-  // stays in a dedicated editable box above it.
-  const readOnly = view.state.facet(readOnlyFacet);
-  const source = document.createElement('div');
-  source.className = 'cm-atomic-table-cell-source';
-  // Read-only cells still show their decorated source but accept no
-  // edits — the editing listeners below are skipped entirely.
-  source.contentEditable = readOnly ? 'false' : 'true';
-  source.spellcheck = !readOnly;
-  // Decorated DOM on mount. Delimiters (`.cm-atomic-mark`) are
-  // `display: none` by default — the caret can't navigate into them,
-  // the reader sees a clean rendered view. When the caret enters a
-  // mark wrap, JS adds `.active` to reveal that wrap's delimiters —
-  // matching the outer-editor cursor-inside-link unfold, applied
-  // uniformly to every inline mark inside cells.
-  cell.appendChild(source);
-  renderCellSourceDecorated(source);
-
-  // All write paths (typing, paste, IME, Tab/Enter navigation, the
-  // context menu, focus-routing) live in `attachCellEditing` and are
-  // wired only when the cell is editable. Read-only cells keep just the
-  // link-open handlers below.
-  if (!readOnly) attachCellEditing(view, cell, source);
-
-  // Link open. The external-link icon is rendered as a real
-  // `.cm-atomic-link-icon` element (see `renderCellToken`), not a CSS
-  // `::after` pseudo — a pseudo-element has no event target, so clicking
-  // its painted region dispatched no pointer event and the link never
-  // opened. We open on `click` (a proper popup-activation gesture, so
-  // `window.open` isn't blocked) and block the caret on `pointerdown`.
-  //
-  // In read-only mode there's no editable link text to protect, so the
-  // whole link (`.cm-atomic-link-wrap`) is the open target — matching
-  // the outer editor. In edit mode the open stays scoped to the
-  // trailing icon so the text itself remains clickable-to-edit.
-  const openTargetFromEvent = (event: Event): HTMLElement | null => {
-    const target = event.target;
-    if (!(target instanceof Element)) return null;
-    const selector = readOnly ? '.cm-atomic-link-wrap' : '.cm-atomic-link-icon';
-    return target.closest<HTMLElement>(selector);
-  };
-
-  source.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0) return;
-    // Block focus / caret placement when pressing the open target; the
-    // open happens on the following `click`.
-    if (openTargetFromEvent(event)) event.preventDefault();
-  });
-
-  source.addEventListener('click', (event) => {
-    const hit = openTargetFromEvent(event);
-    if (!hit) return;
-    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    const url = hit.closest<HTMLElement>('.cm-atomic-link-wrap')?.dataset.url;
-    if (!url) return;
-    event.preventDefault();
-    event.stopPropagation();
-    view.state.facet(tableLinkClickFacet)(url);
-  });
-
-  refreshCellPreview(cell);
-
-  return cell;
-}
-
-// Wire every write path for an editable cell: typing / paste / IME
-// commits, caret-driven mark reveal, Tab/Enter cell navigation, the
-// right-click context menu, and focus-routing for clicks that land
-// outside the inner source element. Skipped wholesale for read-only
-// cells, which keep only the link-open handlers in `makeCell`.
-function attachCellEditing(
-  view: EditorView,
-  cell: HTMLElement,
-  source: HTMLElement,
-): void {
-  // Commit the cell's current DOM text to `dataset.raw`, re-render its
-  // decorated form (so marks the user just typed — e.g. a new `**` pair
-  // — decorate immediately), restore the caret across that rebuild, and
-  // push the change into the document.
-  const commit = () => {
-    // textContent (not innerText) so `display: none` delimiters inside
-    // mark wraps are still captured — otherwise a cell containing
-    // `**bold**` would serialize to just `bold` on every keystroke.
-    const raw = (source.textContent ?? '').replace(/\s+/g, ' ').trim();
-    cell.dataset.raw = raw;
-    const offset = getCaretCharOffset(source);
-    renderCellSourceDecorated(source);
-    if (offset != null) setCaretCharOffset(source, offset);
-    updateActiveMarkForSource(source);
-    refreshCellPreview(cell);
-    dispatchModelFromDom(view, cell);
-  };
-
-  // IME / dead-key composition. `commit` rebuilds the contenteditable
-  // DOM, and doing that mid-composition cancels the composition session
-  // — dropping CJK input, accented characters, and dictation. Suppress
-  // every update while composing and run one commit when it ends.
-  let composing = false;
-  source.addEventListener('compositionstart', () => {
-    composing = true;
-  });
-  source.addEventListener('compositionend', () => {
-    composing = false;
-    commit();
-  });
-
-  source.addEventListener('input', (event) => {
-    if (composing || (event as InputEvent).isComposing) return;
-    commit();
-  });
-
-  // Paste: drop clipboard content in as a single line of plain text.
-  // Without this, pasted rich HTML, newlines, or pipes land in the cell
-  // verbatim; newlines and `|` corrupt the row. We flatten whitespace
-  // and strip markup here, and `escapeCell` neutralizes any literal `|`
-  // on serialize.
-  source.addEventListener('paste', (event) => {
-    event.preventDefault();
-    const text = (event.clipboardData?.getData('text/plain') ?? '')
-      .replace(/\s+/g, ' ')
-      .trim();
-    const sel = source.ownerDocument.defaultView?.getSelection();
-    if (!sel || sel.rangeCount === 0) return;
-    const range = sel.getRangeAt(0);
-    range.deleteContents();
-    range.insertNode(document.createTextNode(text));
-    range.collapse(false);
-    sel.removeAllRanges();
-    sel.addRange(range);
-    commit();
-  });
-
-  // Caret-position listeners. `focus` / `mouseup` / `keyup` cover the
-  // three ways the caret can land in a new mark without firing an
-  // input event (click-to-place, arrow-key nav, tab-into-cell). The
-  // update is idempotent — redundant calls cost nothing.
-  source.addEventListener('focus', () => updateActiveMarkForSource(source));
-  source.addEventListener('mouseup', () => updateActiveMarkForSource(source));
-  source.addEventListener('keyup', () => updateActiveMarkForSource(source));
-
-  // Blur: collapse every active wrap so the reader-resting state
-  // hides all delimiters.
-  source.addEventListener('blur', () => clearActiveMarksInSource(source));
-
-  source.addEventListener('keydown', (event) => {
-    // Enter mirrors Tab — advance to the next cell (appending a row past
-    // the last one) instead of inserting a line break a single-line cell
-    // can't represent. Shift reverses direction for both.
-    if (event.key === 'Tab' || event.key === 'Enter') {
-      event.preventDefault();
-      event.stopPropagation();
-      moveCellFocus(view, cell, event.shiftKey ? -1 : 1);
-    }
-  });
-
-  cell.addEventListener('contextmenu', (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    openCellMenu(view, cell, event.clientX, event.clientY);
-  });
-
-  // When the cell has an image and the source is visually hidden,
-  // clicks land on the cell/image/empty space but not on the source
-  // itself. Route every pointerdown inside the cell to a focus on
-  // the source so the user can edit regardless of where they tapped.
-  // The image's own pointerdown handler already does this, but
-  // covers only image hits — this covers empty padding and the
-  // space between/around images.
-  cell.addEventListener('pointerdown', (event) => {
-    // A click on the editable source — including its inner mark spans
-    // and text — must keep the browser's native caret placement. Forcing
-    // focus-at-end here would yank the caret to the end of the cell
-    // whenever the user clicks a styled run (bold/italic/link). Only
-    // intercept clicks that land OUTSIDE the source (cell padding, the
-    // image preview, the cell box itself) to route focus into it.
-    const target = event.target;
-    if (target instanceof Node && source.contains(target)) return;
-    event.preventDefault();
-    source.focus();
-    placeCaretAtEnd(source);
-  });
-}
-
-// ---- context menu -------------------------------------------------
 
 function cellRowIndex(cell: HTMLElement): number {
   // Rows are indexed within tbody (header isn't a "row" we can
@@ -920,21 +465,473 @@ function cellColIndex(cell: HTMLElement): number {
   return Array.from(tr.querySelectorAll<HTMLElement>('th, td')).indexOf(cell);
 }
 
-function dispatchModel(
+/**
+ * The source range of a cell's content. With `pad`, a row with fewer
+ * cells than the header gets the missing ones, so every cell can be edited.
+ */
+function cellRange(view: EditorView, cell: HTMLElement, pad: boolean): { from: number; to: number } | null {
+  const wrap = cell.closest<HTMLElement>('.cm-atomic-table');
+  const table = wrap ? findCurrentTableRange(view, wrap) : null;
+  if (!table) return null;
+  const doc = view.state.doc;
+  const isHeader = cell.tagName === 'TH';
+  const lineNumber = doc.lineAt(table.from).number + (isHeader ? 0 : 2 + cellRowIndex(cell));
+  if (lineNumber > doc.lines || doc.line(lineNumber).from > table.to) return null;
+  const col = cellColIndex(cell);
+  let line = doc.line(lineNumber);
+  let ranges = cellRanges(line.text, line.from);
+  if (col >= ranges.length && pad && !view.state.facet(readOnlyFacet)) {
+    const text = line.text.trimEnd();
+    const insert = (text.endsWith('|') ? '' : ' |') + '  |'.repeat(col + 1 - ranges.length);
+    view.dispatch({ changes: { from: line.from + text.length, insert } });
+    line = view.state.doc.line(lineNumber);
+    ranges = cellRanges(line.text, line.from);
+  }
+  return ranges[col] ?? null;
+}
+
+/**
+ * The source position at a point in a table cell, or null if the point
+ * isn't in one. (`posAtCoords` only finds the start of a table: it's a
+ * block widget.)
+ */
+export function tablePosAtCoords(
   view: EditorView,
-  wrap: HTMLElement,
-  nextModel: TableModel,
-): void {
-  // A menu can outlive the editable widget that created it when the
-  // host toggles reading mode. Guard before touching its now-detached
-  // DOM so a stale menu action cannot mutate a read-only document (or
-  // make posAtDOM throw on the detached table wrapper).
+  coords: { x: number; y: number },
+  target: EventTarget | null,
+): number | null {
+  const cell = target instanceof Element
+    ? target.closest<HTMLElement>('.cm-atomic-table th, .cm-atomic-table td')
+    : null;
+  if (!cell || !view.contentDOM.contains(cell)) return null;
+  const session = cellSessions.get(cell);
+  if (session) {
+    const pos = session.sub.posAtCoords(coords);
+    return pos == null ? null : session.from + pos;
+  }
+  const range = cellRange(view, cell, false);
+  if (!range) return null;
+  return range.from + Math.min(sourceOffsetAt(cell, coords.x, coords.y), range.to - range.from);
+}
+
+// ---- cell editors -----------------------------------------------------
+
+/** Changes the cell editor makes in the main document. */
+const fromCellEditor = Annotation.define<boolean>();
+/** Changes of the main document the cell editor takes over. */
+const fromMainEditor = Annotation.define<boolean>();
+
+interface CellSession {
+  main: EditorView;
+  sub: EditorView;
+  cell: HTMLElement;
+  /** Where the cell editor's document starts in the main document. */
+  from: number;
+}
+
+const sessions = new WeakMap<EditorView, CellSession>();
+const cellSessions = new WeakMap<HTMLElement, CellSession>();
+
+/** Extensions of the editors in table cells, see `TablesConfig.cellExtensions`. */
+const tableCellExtensions = Facet.define<Extension, Extension[]>();
+
+/** Edits the cell in an editor of its own, with the cursor at `offset` in its source. */
+function activateCell(view: EditorView, cell: HTMLElement, offset: number | 'end' = 'end'): void {
   if (view.state.facet(readOnlyFacet)) return;
-  const range = findCurrentTableRange(view, wrap);
-  if (!range) return;
-  const next = serializeTable(nextModel);
+  endSession(view);
+  const range = cellRange(view, cell, true);
+  const content = contentOf(cell);
+  if (!range || !content) return;
+  const doc = view.state.sliceDoc(range.from, range.to);
+  const anchor = offset === 'end' ? doc.length : Math.max(0, Math.min(offset, doc.length));
+
+  const session = { main: view, cell, from: range.from } as CellSession;
+  session.sub = new EditorView({
+    state: EditorState.create({
+      doc,
+      selection: { anchor },
+      extensions: [cellEditorExtensions(session), view.state.facet(tableCellExtensions)],
+    }),
+    dispatchTransactions: (transactions, sub) => forwardToMain(session, transactions, sub),
+  });
+  sessions.set(view, session);
+  cellSessions.set(cell, session);
+  cell.classList.add('cm-atomic-table-cell-active');
+  cell.appendChild(session.sub.dom);
+  session.sub.focus();
+}
+
+function endSession(view: EditorView, render = true): void {
+  const session = sessions.get(view);
+  if (!session) return;
+  sessions.delete(view);
+  cellSessions.delete(session.cell);
+  // Destroyed after the event or transaction that ends it, which may be
+  // one of its own.
+  session.sub.dom.remove();
+  queueMicrotask(() => session.sub.destroy());
+  session.cell.classList.remove('cm-atomic-table-cell-active');
+  if (render) renderStatic(view, session.cell);
+}
+
+function forwardToMain(session: CellSession, transactions: readonly Transaction[], sub: EditorView): void {
+  sub.update(transactions);
+  for (const tr of transactions) {
+    if (!tr.docChanged || tr.annotation(fromMainEditor)) continue;
+    const changes: ChangeSpec[] = [];
+    tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+      changes.push({ from: session.from + fromA, to: session.from + toA, insert: inserted });
+    });
+    session.main.dispatch({
+      changes,
+      // So the main history restores the cursor into the cell.
+      selection: { anchor: session.from + tr.newSelection.main.head },
+      annotations: [
+        fromCellEditor.of(true),
+        Transaction.userEvent.of(tr.annotation(Transaction.userEvent) ?? 'input'),
+      ],
+    });
+  }
+}
+
+/** Takes changes of the cell's text from elsewhere (undo, a reload) into its editor. */
+const cellSessionSync = ViewPlugin.fromClass(
+  class {
+    constructor(readonly view: EditorView) {}
+
+    update(update: ViewUpdate): void {
+      const session = sessions.get(update.view);
+      if (!session || !update.docChanged) return;
+      if (update.transactions.every((tr) => !tr.docChanged || tr.annotation(fromCellEditor))) return;
+      const range = session.cell.isConnected ? cellRange(update.view, session.cell, false) : null;
+      if (!range) {
+        endSession(update.view, false);
+        return;
+      }
+      session.from = range.from;
+      const text = update.state.sliceDoc(range.from, range.to);
+      const current = session.sub.state.doc.toString();
+      if (text === current) return;
+      let start = 0;
+      while (start < text.length && start < current.length && text[start] === current[start]) start++;
+      let end = 0;
+      while (
+        end < text.length - start &&
+        end < current.length - start &&
+        text[text.length - 1 - end] === current[current.length - 1 - end]
+      ) end++;
+      const head = update.state.selection.main.head;
+      session.sub.dispatch({
+        changes: { from: start, to: current.length - end, insert: text.slice(start, text.length - end) },
+        selection: head >= range.from && head <= range.to ? { anchor: head - range.from } : undefined,
+        annotations: fromMainEditor.of(true),
+      });
+    }
+
+    destroy(): void {
+      endSession(this.view, false);
+    }
+  },
+);
+
+/** A typed or pasted `|` is escaped (unless it is already), line breaks become spaces. */
+function keepRowIntact(tr: Transaction): Transaction | TransactionSpec {
+  if (!tr.docChanged || tr.annotation(fromMainEditor)) return tr;
+  let changed = false;
+  const specs: ChangeSpec[] = [];
+  tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+    const text = inserted.toString();
+    let sanitized = '';
+    let previous = tr.startState.sliceDoc(Math.max(0, fromA - 1), fromA);
+    for (const character of text.replace(/\r?\n/g, ' ')) {
+      sanitized += character === '|' && previous !== '\\' ? '\\|' : character;
+      previous = character;
+    }
+    if (sanitized !== text) changed = true;
+    specs.push({ from: fromA, to: toA, insert: sanitized });
+  });
+  if (!changed) return tr;
+  const changes = ChangeSet.of(specs, tr.startState.doc.length);
+  return {
+    changes,
+    selection: EditorSelection.cursor(changes.mapPos(tr.startState.selection.main.head, 1)),
+    annotations: tr.annotation(Transaction.userEvent) ? Transaction.userEvent.of(tr.annotation(Transaction.userEvent)!) : [],
+  };
+}
+
+function cellEditorExtensions(session: CellSession): Extension {
+  const { main, cell } = session;
+  const atEdge = (sub: EditorView, dir: -1 | 1) => {
+    const range = sub.state.selection.main;
+    return range.empty && range.head === (dir < 0 ? 0 : sub.state.doc.length);
+  };
+  // On the first (last) visual line of the cell.
+  const onEdgeLine = (sub: EditorView, dir: -1 | 1) => {
+    const range = sub.state.selection.main;
+    if (!range.empty) return false;
+    const here = sub.coordsAtPos(range.head);
+    const edge = sub.coordsAtPos(dir < 0 ? 0 : sub.state.doc.length);
+    return !here || !edge || Math.abs(here.top - edge.top) < 2;
+  };
+  // After the key event: these end this cell editor.
+  const later = (action: () => unknown) => () => {
+    queueMicrotask(() => {
+      if (sessions.get(main) === session) action();
+    });
+    return true;
+  };
+  return [
+    Prec.high(
+      keymap.of([
+        {
+          key: 'Tab',
+          run: later(() => moveToCell(main, cell, 1, 'end', true)),
+          shift: later(() => moveToCell(main, cell, -1, 'end')),
+        },
+        {
+          key: 'Enter',
+          run: later(() => moveToCell(main, cell, 1, 'end', true)),
+          shift: later(() => moveToCell(main, cell, -1, 'end')),
+        },
+        { key: 'Escape', run: later(() => leaveTable(main, cell, 1)) },
+        { key: 'Mod-z', run: later(() => undo(main)), preventDefault: true },
+        { key: 'Mod-Shift-z', run: later(() => redo(main)), preventDefault: true },
+        { key: 'Mod-y', run: later(() => redo(main)), preventDefault: true },
+        { key: 'ArrowUp', run: (sub) => onEdgeLine(sub, -1) && later(() => moveToRow(main, cell, -1))() },
+        { key: 'ArrowDown', run: (sub) => onEdgeLine(sub, 1) && later(() => moveToRow(main, cell, 1))() },
+        { key: 'ArrowLeft', run: (sub) => atEdge(sub, -1) && later(() => moveToCell(main, cell, -1, 'end'))() },
+        { key: 'ArrowRight', run: (sub) => atEdge(sub, 1) && later(() => moveToCell(main, cell, 1, 'start'))() },
+      ]),
+    ),
+    EditorState.transactionFilter.of(keepRowIntact),
+    EditorView.domEventHandlers({
+      blur: (_event, sub) => {
+        // Not when the window loses the focus: the cell is still edited when it comes back.
+        setTimeout(() => {
+          if (sessions.get(main) === session && document.hasFocus() && !sub.hasFocus) endSession(main);
+        }, 0);
+        return false;
+      },
+    }),
+  ];
+}
+
+/** Edits the next (previous) cell; Tab past the last one adds a row. */
+function moveToCell(view: EditorView, cell: HTMLElement, dir: 1 | -1, at: 'start' | 'end', appendAtEnd = false): boolean {
+  const wrap = cell.closest<HTMLElement>('.cm-atomic-table');
+  if (!wrap) return false;
+  const cells = getAllCells(wrap);
+  const next = cells.indexOf(cell) + dir;
+  if (next < 0) return leaveTable(view, cell, -1);
+  if (next >= cells.length) return appendAtEnd ? appendRow(view, wrap) : leaveTable(view, cell, 1);
+  activateCell(view, cells[next], at === 'start' ? 0 : 'end');
+  return true;
+}
+
+/** Edits the cell above (below), or leaves the table. */
+function moveToRow(view: EditorView, cell: HTMLElement, dir: 1 | -1): boolean {
+  const wrap = cell.closest<HTMLElement>('.cm-atomic-table');
+  const rows = wrap ? Array.from(wrap.querySelectorAll<HTMLElement>('tr')) : [];
+  const row = rows[rows.indexOf(cell.closest<HTMLElement>('tr')!) + dir];
+  const target = row?.querySelectorAll<HTMLElement>('th, td')[cellColIndex(cell)];
+  if (!target) return leaveTable(view, cell, dir);
+  activateCell(view, target, 'end');
+  return true;
+}
+
+/** Puts the main editor's cursor on the line before (after) the table. */
+function leaveTable(view: EditorView, cell: HTMLElement, dir: 1 | -1): boolean {
+  const wrap = cell.closest<HTMLElement>('.cm-atomic-table');
+  const table = wrap ? findCurrentTableRange(view, wrap) : null;
+  endSession(view);
+  if (!table) return true;
+  const doc = view.state.doc;
+  const first = doc.lineAt(table.from);
+  const last = doc.lineAt(table.to);
+  const anchor = dir < 0
+    ? (first.number > 1 ? first.from - 1 : first.from)
+    : (last.number < doc.lines ? last.to + 1 : last.to);
+  view.focus();
+  view.dispatch({ selection: { anchor }, scrollIntoView: true });
+  return true;
+}
+
+function findWrapAt(view: EditorView, from: number): HTMLElement | null {
+  for (const wrap of view.contentDOM.querySelectorAll<HTMLElement>('.cm-atomic-table')) {
+    try {
+      if (view.posAtDOM(wrap) === from) return wrap;
+    } catch {
+      // posAtDOM can throw on detached/transitional DOM nodes.
+    }
+  }
+  return null;
+}
+
+/** Adds an empty row after the last one and edits its first cell. */
+function appendRow(view: EditorView, wrap: HTMLElement): boolean {
+  if (view.state.facet(readOnlyFacet)) return false;
+  const table = findCurrentTableRange(view, wrap);
+  if (!table) return false;
+  const columns = wrap.querySelectorAll('thead th').length;
+  const last = view.state.doc.lineAt(table.to);
+  endSession(view);
   view.dispatch({
-    changes: { from: range.from, to: range.to, insert: next },
+    changes: { from: last.to, insert: '\n| ' + Array<string>(columns).fill('').join(' | ') + ' |' },
+    annotations: Transaction.userEvent.of('input'),
+  });
+  // The row count changed, so the table was rebuilt.
+  const rows = findWrapAt(view, table.from)?.querySelectorAll<HTMLElement>('tbody tr');
+  const cell = rows?.[rows.length - 1]?.querySelector<HTMLElement>('td');
+  if (cell) activateCell(view, cell, 'end');
+  return true;
+}
+
+// ---- widget ---------------------------------------------------------
+
+class TableWidget extends WidgetType {
+  constructor(
+    readonly model: TableModel,
+    readonly readOnly: boolean,
+    /** Changes when wiki links resolve, so the cells render again. */
+    readonly revision: number,
+  ) {
+    super();
+  }
+
+  eq(other: TableWidget): boolean {
+    return other.readOnly === this.readOnly && other.revision === this.revision && sameModel(other.model, this.model);
+  }
+
+  private get shape(): string {
+    return `${this.model.header.length}x${this.model.rows.length}`;
+  }
+
+  // Same shape: update the cells in place (the cell being edited keeps its
+  // editor), so typing doesn't rebuild the table.
+  updateDOM(dom: HTMLElement, view: EditorView): boolean {
+    if (dom.dataset.shape !== this.shape || dom.dataset.readOnly !== String(this.readOnly)) return false;
+    const resolved = dom.dataset.revision !== String(this.revision);
+    const texts = cellTexts(this.model);
+    const columns = this.model.header.length;
+    getAllCells(dom).forEach((cell, i) => {
+      cell.style.textAlign = this.model.align?.[i % columns] ?? '';
+      if (cell.dataset.raw === texts[i] && !(resolved && texts[i].includes('[['))) return;
+      cell.dataset.raw = texts[i];
+      if (!cellSessions.has(cell)) renderStatic(view, cell);
+    });
+    dom.dataset.revision = String(this.revision);
+    return true;
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'cm-atomic-table';
+    wrap.dataset.shape = this.shape;
+    wrap.dataset.readOnly = String(this.readOnly);
+    wrap.dataset.revision = String(this.revision);
+
+    const table = document.createElement('table');
+    wrap.appendChild(table);
+    const columns = this.model.header.length;
+    const row = (tag: 'th' | 'td', texts: string[]) => {
+      const tr = document.createElement('tr');
+      for (let c = 0; c < columns; c++) tr.appendChild(makeCell(view, tag, texts[c] ?? '', this.model.align?.[c] ?? null));
+      return tr;
+    };
+    const thead = document.createElement('thead');
+    thead.appendChild(row('th', this.model.header));
+    table.appendChild(thead);
+    const tbody = document.createElement('tbody');
+    for (const texts of this.model.rows) tbody.appendChild(row('td', texts));
+    table.appendChild(tbody);
+    return wrap;
+  }
+
+  destroy(dom: HTMLElement): void {
+    for (const cell of getAllCells(dom)) {
+      const session = cellSessions.get(cell);
+      if (session) endSession(session.main, false);
+    }
+  }
+
+  // The cells handle their events (and the cell editors theirs); CM6
+  // stays out of events within the widget.
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+function makeCell(view: EditorView, tag: 'th' | 'td', raw: string, align: Alignment): HTMLElement {
+  const cell = document.createElement(tag);
+  cell.dataset.raw = raw;
+  if (align) cell.style.textAlign = align;
+  const content = document.createElement('div');
+  content.className = 'cm-atomic-table-cell-content';
+  cell.appendChild(content);
+  renderStatic(view, cell);
+
+  // Links open (wiki links on click, other links on their icon, in
+  // read-only mode on click); elsewhere a click edits the cell, with the
+  // cursor where it was clicked.
+  const linkTarget = (event: MouseEvent) => {
+    if (!(event.target instanceof Element)) return null;
+    if (event.target.closest('[data-wiki-link-target]')) return event.target;
+    return view.state.facet(readOnlyFacet)
+      ? event.target.closest<HTMLElement>('.cm-atomic-link')
+      : linkIconHitTarget(event, content);
+  };
+  cell.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 || cellSessions.has(cell)) return;
+    if (linkTarget(event)) {
+      event.preventDefault();
+      return;
+    }
+    if (view.state.facet(readOnlyFacet)) return;
+    event.preventDefault();
+    activateCell(view, cell, sourceOffsetAt(cell, event.clientX, event.clientY));
+  });
+  cell.addEventListener('click', (event) => {
+    if (cellSessions.has(cell)) return;
+    if (openWikiLinkFromEvent(view, event)) {
+      event.preventDefault();
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    const url = linkTarget(event)?.closest<HTMLElement>('[data-url]')?.dataset.url;
+    if (!url) return;
+    event.preventDefault();
+    view.state.facet(tableLinkClickFacet)(url);
+  });
+  cell.addEventListener('contextmenu', (event) => {
+    if (view.state.facet(readOnlyFacet)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    openCellMenu(view, cell, event.clientX, event.clientY);
+  });
+  return cell;
+}
+
+// ---- context menu -------------------------------------------------
+
+function currentModel(view: EditorView, wrap: HTMLElement): { model: TableModel; range: { from: number; to: number } } | null {
+  const range = findCurrentTableRange(view, wrap);
+  if (!range) return null;
+  let node: SyntaxNode | null = syntaxTree(view.state).resolveInner(range.from, 1);
+  while (node && node.name !== 'Table') node = node.parent;
+  const model = node ? parseTable(view.state, node) : null;
+  return model ? { model, range } : null;
+}
+
+function updateModel(view: EditorView, wrap: HTMLElement, change: (model: TableModel) => void): void {
+  // A menu can outlive the editable widget that created it when the
+  // host toggles reading mode.
+  if (view.state.facet(readOnlyFacet)) return;
+  const current = currentModel(view, wrap);
+  if (!current) return;
+  endSession(view);
+  change(current.model);
+  view.dispatch({
+    changes: { from: current.range.from, to: current.range.to, insert: serializeTable(current.model) },
   });
 }
 
@@ -955,66 +952,37 @@ function openCellMenu(
   menu.style.left = `${x}px`;
   menu.style.top = `${y}px`;
 
-  type MenuItem = { label: string; action: () => void } | 'separator';
+  type MenuItem = { label: string; action: (model: TableModel) => void } | 'separator';
   const items: MenuItem[] = [];
 
   if (!isHeader) {
-    items.push({
-      label: 'Insert row above',
-      action: () => {
-        const m = readModelFromDom(wrap);
-        m.rows.splice(row, 0, m.header.map(() => ''));
-        dispatchModel(view, wrap, m);
-      },
-    });
-    items.push({
-      label: 'Insert row below',
-      action: () => {
-        const m = readModelFromDom(wrap);
-        m.rows.splice(row + 1, 0, m.header.map(() => ''));
-        dispatchModel(view, wrap, m);
-      },
-    });
+    items.push({ label: 'Insert row above', action: (m) => m.rows.splice(row, 0, m.header.map(() => '')) });
+    items.push({ label: 'Insert row below', action: (m) => m.rows.splice(row + 1, 0, m.header.map(() => '')) });
     items.push({
       label: 'Delete row',
-      action: () => {
-        const m = readModelFromDom(wrap);
+      action: (m) => {
         if (row >= 0 && row < m.rows.length) m.rows.splice(row, 1);
-        dispatchModel(view, wrap, m);
       },
     });
     items.push('separator');
   }
 
-  items.push({
-    label: 'Insert column left',
-    action: () => {
-      const m = readModelFromDom(wrap);
-      m.header.splice(col, 0, '');
-      for (const r of m.rows) r.splice(col, 0, '');
-      dispatchModel(view, wrap, m);
-    },
-  });
-  items.push({
-    label: 'Insert column right',
-    action: () => {
-      const m = readModelFromDom(wrap);
-      m.header.splice(col + 1, 0, '');
-      for (const r of m.rows) r.splice(col + 1, 0, '');
-      dispatchModel(view, wrap, m);
-    },
-  });
+  const insertColumn = (m: TableModel, at: number) => {
+    m.header.splice(at, 0, '');
+    m.align?.splice(at, 0, null);
+    for (const r of m.rows) r.splice(at, 0, '');
+  };
+  items.push({ label: 'Insert column left', action: (m) => insertColumn(m, col) });
+  items.push({ label: 'Insert column right', action: (m) => insertColumn(m, col + 1) });
   items.push({
     label: 'Delete column',
-    action: () => {
-      const m = readModelFromDom(wrap);
-      // Guard: don't leave the table with zero columns — lezer
-      // wouldn't re-parse that as a Table and the widget would
-      // vanish mid-edit. Keeping the last column as the floor.
+    action: (m) => {
+      // Don't leave the table with zero columns — lezer wouldn't
+      // re-parse that as a Table.
       if (m.header.length <= 1 || col < 0) return;
       m.header.splice(col, 1);
+      m.align?.splice(col, 1);
       for (const r of m.rows) r.splice(col, 1);
-      dispatchModel(view, wrap, m);
     },
   });
 
@@ -1046,7 +1014,7 @@ function openCellMenu(
     btn.className = 'cm-atomic-table-menu-item';
     btn.textContent = item.label;
     btn.addEventListener('click', () => {
-      item.action();
+      updateModel(view, wrap, item.action);
       dismiss();
     });
     menu.appendChild(btn);
@@ -1072,115 +1040,11 @@ function openCellMenu(
   }, 0);
 }
 
-function dispatchModelFromDom(view: EditorView, cell: HTMLElement): void {
-  if (view.state.facet(readOnlyFacet)) return;
-  const wrap = cell.closest<HTMLElement>('.cm-atomic-table');
-  if (!wrap) return;
-  const range = findCurrentTableRange(view, wrap);
-  if (!range) return;
-
-  const model = readModelFromDom(wrap);
-  const next = serializeTable(model);
-  // Guard against no-op dispatches.
-  if (view.state.sliceDoc(range.from, range.to) === next) return;
-
-  view.dispatch({
-    changes: { from: range.from, to: range.to, insert: next },
-    // Tag as typing so CM6's history coalesces consecutive cell edits
-    // into one undo group instead of one step per keystroke (each of
-    // which rewrites the whole table range).
-    annotations: Transaction.userEvent.of('input.type'),
-  });
-}
-
-function moveCellFocus(view: EditorView, cell: HTMLElement, dir: 1 | -1): void {
-  const wrap = cell.closest<HTMLElement>('.cm-atomic-table');
-  if (!wrap) return;
-  const cells = getAllCells(wrap);
-  const idx = cells.indexOf(cell);
-  if (idx < 0) return;
-
-  const next = idx + dir;
-  if (next < 0) {
-    // Shift-Tab from the first cell — blur the source; let the
-    // browser decide where focus goes next (probably the previous
-    // focusable element on the page). CM6 keeps its own selection
-    // where it was.
-    getCellSource(cell)?.blur();
-    return;
-  }
-  if (next >= cells.length) {
-    // Tab past the last cell — append a new empty row and focus its
-    // first cell. We dispatch through the same path as a cell edit,
-    // then grab the new first cell after the DOM reconciles.
-    appendRow(view, wrap);
-    return;
-  }
-  const source = getCellSource(cells[next]);
-  if (!source) return;
-  source.focus();
-  placeCaretAtEnd(source);
-}
-
-function appendRow(view: EditorView, wrap: HTMLElement): void {
-  if (view.state.facet(readOnlyFacet)) return;
-  const range = findCurrentTableRange(view, wrap);
-  if (!range) return;
-  const model = readModelFromDom(wrap);
-  model.rows.push(model.header.map(() => ''));
-  const next = serializeTable(model);
-  view.dispatch({
-    changes: { from: range.from, to: range.to, insert: next },
-  });
-
-  // Adding a row changes the widget's row count, so `eq` returns
-  // false and CM6 rebuilds the widget DOM. The old `wrap` reference
-  // is now detached. Wait for the paint that attaches the new DOM,
-  // then look up the fresh widget by position and focus its new
-  // last-row cell. Double-rAF because the first rAF only guarantees
-  // CM6 has processed the dispatch; the second ensures the layout
-  // has painted so focus commands don't get lost.
-  const { from } = range;
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
-      if (view.state.facet(readOnlyFacet)) return;
-      const tables = Array.from(
-        view.dom.querySelectorAll<HTMLElement>('.cm-atomic-table'),
-      );
-      let target: HTMLElement | null = null;
-      for (const el of tables) {
-        try {
-          if (view.posAtDOM(el) === from) {
-            target = el;
-            break;
-          }
-        } catch {
-          // posAtDOM can throw on detached/transitional DOM nodes
-          // — skip and keep looking.
-        }
-      }
-      if (!target) return;
-      const rows = target.querySelectorAll<HTMLElement>('tbody tr');
-      const newRow = rows[rows.length - 1];
-      const firstCell = newRow?.querySelector<HTMLElement>('td');
-      const firstSource = firstCell ? getCellSource(firstCell) : null;
-      if (!firstSource) return;
-      firstSource.focus();
-      placeCaretAtEnd(firstSource);
-    });
-  });
-}
-
 // Backspace at the line immediately after a table normally deletes
 // the `\n` separator and merges the line-below into the table's last
-// source line. Lezer then re-parses the merged content as part of
-// the table (or mangles it), producing the "swallow" behavior where
-// content below the table looks like it's been absorbed as new rows.
-//
-// Instead, when the caret sits right after a Table and the user hits
-// backspace, select the whole Table range — same pattern Obsidian
-// uses for treating the table as an atomic unit for deletion. The
-// caller can press backspace again to actually delete the selected
+// source line. Instead, select the whole Table range — same pattern
+// Obsidian uses for treating the table as an atomic unit for deletion.
+// The caller can press backspace again to actually delete the selected
 // table.
 function backspaceAtTableBoundary(view: EditorView): boolean {
   const { state } = view;
@@ -1193,11 +1057,8 @@ function backspaceAtTableBoundary(view: EditorView): boolean {
   const tree = syntaxTree(state);
   let tableBefore: SyntaxNode | null = null;
 
-  // Scan a few positions back for a Table whose end is adjacent to
-  // the caret. `table.to` is the position just after the table's
-  // last character — if the caret sits on the next line, `pos` will
-  // be one past `table.to` (the \n separator at `table.to` + start
-  // of the line after). Accept both.
+  // `table.to` is the position just after the table's last character —
+  // if the caret sits on the next line, `pos` will be one past it.
   tree.iterate({
     from: Math.max(0, pos - 2),
     to: pos,
@@ -1220,15 +1081,11 @@ function backspaceAtTableBoundary(view: EditorView): boolean {
 
 // ---- state field ----------------------------------------------------
 
-function buildTableWidgets(state: EditorState): DecorationSet {
+function buildTableWidgets(state: EditorState, revision: number): DecorationSet {
   const ranges: Range<Decoration>[] = [];
   const readOnly = state.facet(readOnlyFacet);
   // Force full-doc parse so tables past the initial parsed region
-  // also get the widget treatment. This StateField only rebuilds on
-  // doc change; CM6's background parser advancing the tree later
-  // doesn't retrigger it, so a partial tree at mount means orphaned
-  // `| col |` raw lines for the rest of the session. 200ms budget
-  // bounds the worst case on very long atoms.
+  // also get the widget treatment. 200ms budget bounds the worst case.
   const tree =
     ensureSyntaxTree(state, state.doc.length, 200) ?? syntaxTree(state);
   const doc = state.doc;
@@ -1244,7 +1101,7 @@ function buildTableWidgets(state: EditorState): DecorationSet {
       const endLine = doc.lineAt(node.to);
       ranges.push(
         Decoration.replace({
-          widget: new TableWidget(model, readOnly),
+          widget: new TableWidget(model, readOnly, revision),
           block: true,
         }).range(startLine.from, endLine.to),
       );
@@ -1256,19 +1113,9 @@ function buildTableWidgets(state: EditorState): DecorationSet {
 }
 
 // Detect whether a doc change could have added, removed, or modified
-// a Table node. Two cheap signals:
-//
-//   1. Any existing table decoration overlaps the changed range
-//      (edit to / deletion of an existing table).
-//   2. Any line touched by the change contains a pipe `|`. GFM
-//      tables are pipe-delimited, so every table line has one and
-//      editing one without touching a pipe character is impossible.
-//      Prose rarely contains pipes; the occasional false positive
-//      is fine because `buildTableWidgets` fails cleanly when
-//      lezer didn't emit a Table.
-//
-// If neither fires, skip the full-doc walk and just map existing
-// decorations through the change.
+// a Table node: an existing table decoration overlaps the changed range,
+// or a line touched by the change contains a pipe `|`. If neither fires,
+// skip the full-doc walk and just map existing decorations.
 function changeAffectsTables(tr: Transaction, existing: DecorationSet): boolean {
   let affected = false;
   tr.changes.iterChanges((fromA, toA) => {
@@ -1295,27 +1142,43 @@ function changeAffectsTables(tr: Transaction, existing: DecorationSet): boolean 
   return affected;
 }
 
-const tableField = StateField.define<DecorationSet>({
-  create: (state) => buildTableWidgets(state),
-  update(deco, tr) {
-    // Tree-growth effect: lezer's background parser caught up to a
-    // region that wasn't parsed when we last built. Rebuild so any
-    // newly-visible Table nodes get their widget.
-    for (const effect of tr.effects) {
-      if (effect.is(treeGrowthEffect)) return buildTableWidgets(tr.state);
+function tablesMention(decorations: DecorationSet, targets: string[]): boolean {
+  let found = false;
+  decorations.between(0, Number.MAX_SAFE_INTEGER, (_from, _to, decoration) => {
+    const widget = decoration.spec.widget;
+    if (widget instanceof TableWidget && cellTexts(widget.model).some((text) => targets.some((t) => text.includes(t)))) {
+      found = true;
+      return false;
     }
-    // Reading-mode toggle: rebuild so cells re-render editable / inert.
+  });
+  return found;
+}
+
+const tableField = StateField.define<{ decorations: DecorationSet; revision: number }>({
+  create: (state) => ({ decorations: buildTableWidgets(state, 0), revision: 0 }),
+  update(value, tr) {
+    // Wiki links in cells resolved: render those cells again.
+    const targets = resolvedWikiLinkTargets(tr);
+    if (targets.length > 0 && !tr.docChanged && tablesMention(value.decorations, targets)) {
+      const revision = value.revision + 1;
+      return { decorations: buildTableWidgets(tr.state, revision), revision };
+    }
+    // Tree-growth effect: lezer's background parser caught up to a
+    // region that wasn't parsed when we last built. Reading-mode toggle:
+    // cells become editable / inert.
     if (
+      tr.effects.some((effect) => effect.is(treeGrowthEffect)) ||
       tr.startState.facet(readOnlyFacet) !== tr.state.facet(readOnlyFacet)
     ) {
-      return buildTableWidgets(tr.state);
+      return { decorations: buildTableWidgets(tr.state, value.revision), revision: value.revision };
     }
-    if (!tr.docChanged) return deco;
-    const mapped = deco.map(tr.changes);
-    if (!changeAffectsTables(tr, deco)) return mapped;
-    return buildTableWidgets(tr.state);
+    if (!tr.docChanged) return value;
+    if (!changeAffectsTables(tr, value.decorations)) {
+      return { decorations: value.decorations.map(tr.changes), revision: value.revision };
+    }
+    return { decorations: buildTableWidgets(tr.state, value.revision), revision: value.revision };
   },
-  provide: (f) => EditorView.decorations.from(f),
+  provide: (f) => EditorView.decorations.from(f, (value) => value.decorations),
 });
 
 export interface TablesConfig {
@@ -1325,6 +1188,12 @@ export interface TablesConfig {
    * '_blank', 'noopener,noreferrer')`.
    */
   onLinkClick?: (url: string) => void;
+  /**
+   * Extensions of the editors in table cells: the markdown language
+   * (without block syntax, see `TABLE_CELL_BLOCK_SYNTAX`), the theme, the
+   * live preview, wiki links… Without them a cell is edited as plain text.
+   */
+  cellExtensions?: Extension;
 }
 
 const defaultLinkOpener = (url: string): void => {
@@ -1335,9 +1204,8 @@ const defaultLinkOpener = (url: string): void => {
   }
 };
 
-// Per-view facet so `makeCell`'s pointerdown handler can look up the
-// current link-click callback. Avoids threading the config through the
-// widget constructor and toDOM args.
+// Per-view facet so the cells' click handler can look up the current
+// link-click callback.
 export const tableLinkClickFacet = Facet.define<
   (url: string) => void,
   (url: string) => void
@@ -1349,7 +1217,9 @@ export function tables(config: TablesConfig = {}): Extension {
   return [
     tableField,
     treeProgressPlugin,
+    cellSessionSync,
     ...(config.onLinkClick ? [tableLinkClickFacet.of(config.onLinkClick)] : []),
+    ...(config.cellExtensions ? [tableCellExtensions.of(config.cellExtensions)] : []),
     // Prec.high so we run before the default Backspace binding.
     Prec.high(keymap.of([{ key: 'Backspace', run: backspaceAtTableBoundary }])),
   ];

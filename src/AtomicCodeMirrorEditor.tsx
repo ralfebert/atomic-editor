@@ -55,7 +55,7 @@ import { htmlBlocks } from './html-blocks';
 import { highlightMarkdown } from './highlight';
 import { inlinePreview } from './inline-preview';
 import { readOnlyExtension } from './read-only';
-import { tables } from './table-widget';
+import { TABLE_CELL_BLOCK_SYNTAX, tables } from './table-widget';
 
 // Stable references so consumers that don't pass `codeLanguages` or
 // `extensions` don't force-remount the editor on every render.
@@ -244,6 +244,13 @@ export interface AtomicCodeMirrorEditorProps {
    * ```
    */
   extensions?: readonly Extension[];
+
+  /**
+   * Extensions also for the editors of table cells (e.g. `wikiLinks`),
+   * in addition to the language, theme and live preview they get anyway.
+   * Captured at mount like `extensions`.
+   */
+  tableCellExtensions?: readonly Extension[];
 }
 
 /**
@@ -269,6 +276,7 @@ export function AtomicCodeMirrorEditor({
   codeLanguages = EMPTY_CODE_LANGUAGES,
   markdownExtensions = EMPTY_MARKDOWN_EXTENSIONS,
   extensions = EMPTY_EXTENSIONS,
+  tableCellExtensions = EMPTY_EXTENSIONS,
 }: AtomicCodeMirrorEditorProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -365,6 +373,26 @@ export function AtomicCodeMirrorEditor({
           ]),
           tables({
             onLinkClick: handleLinkClick,
+            // A cell is one line of inline markdown, rendered like the text.
+            cellExtensions: [
+              highlightSpecialChars(),
+              drawSelection(),
+              closeBrackets(),
+              EditorView.lineWrapping,
+              markdown({
+                base: markdownLanguage,
+                codeLanguages: [...codeLanguages],
+                extensions: [highlightMarkdown, ...markdownExtensions, { remove: TABLE_CELL_BLOCK_SYNTAX }],
+              }),
+              markdownLanguage.data.of({
+                closeBrackets: { brackets: ['(', '[', '{', "'", '"', '*', '_', '`'] },
+              }),
+              atomicMarkdownSyntax,
+              atomicEditorTheme,
+              keymap.of([...closeBracketsKeymap, ...defaultKeymap]),
+              inlinePreview({ onLinkClick: handleLinkClick }),
+              ...tableCellExtensions,
+            ],
           }),
           frontmatterProperties(),
           imageBlocks(),

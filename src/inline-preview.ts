@@ -73,7 +73,7 @@ const previewFrozenField = StateField.define<boolean>({
   },
 });
 
-function linkIconHitTarget(event: MouseEvent, root?: HTMLElement): HTMLElement | null {
+export function linkIconHitTarget(event: MouseEvent, root?: HTMLElement): HTMLElement | null {
   const target = event.target;
   if (!(target instanceof Element)) return null;
   const linkEl = target.closest<HTMLElement>('.cm-atomic-link');

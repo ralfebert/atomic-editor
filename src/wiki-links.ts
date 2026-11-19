@@ -1,5 +1,5 @@
 import { autocompletion, type Completion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete';
-import { Prec, StateEffect, StateField, type EditorState, type Extension, type Range, type Text } from '@codemirror/state';
+import { Facet, Prec, StateEffect, StateField, type EditorState, type Extension, type Range, type Text, type Transaction } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, WidgetType, keymap, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { ImageWidget } from './image-blocks';
 import { readOnlyFacet } from './read-only';
@@ -37,7 +37,7 @@ export interface WikiLinksConfig {
   debounceMs?: number;
 }
 
-interface ParsedWikiLink {
+export interface ParsedWikiLink {
   /** Includes the `!` of an embed. */
   from: number;
   to: number;
@@ -146,8 +146,9 @@ class WikiLinkResolverPlugin {
     }
   }
 
-  private resolve(target: string): void {
-    if (!this.config.resolve) return;
+  /** Also for links outside the visible ranges, e.g. in table cells (a replaced range). */
+  resolve(target: string): void {
+    if (!this.config.resolve || this.pending.has(target) || this.view.state.field(this.decorationField).resolved.has(target)) return;
 
     this.pending.add(target);
     this.config.resolve(target)
@@ -211,14 +212,75 @@ export function wikiLinks(config: WikiLinksConfig = {}): Extension {
     provide: (fieldValue) => EditorView.decorations.from(fieldValue, (value) => value.decorations),
   });
 
+  const plugin = ViewPlugin.define((view) => new WikiLinkResolverPlugin(view, config, field));
   return [
     field,
-    ViewPlugin.define((view) => new WikiLinkResolverPlugin(view, config, field)),
+    plugin,
+    wikiLinksFacet.of({ config, field, plugin }),
     makeWikiLinkPointerGuard(config),
     wikiLinkEditKeymap(),
     wikiLinkCompletions(config),
     makeWikiLinkClickHandler(config),
   ];
+}
+
+interface WikiLinksEntry {
+  config: WikiLinksConfig;
+  field: StateField<WikiLinkDecorationState>;
+  plugin: ViewPlugin<WikiLinkResolverPlugin>;
+}
+
+/** The `wikiLinks` extension of the editor, for rendering links outside its decorations. */
+const wikiLinksFacet = Facet.define<WikiLinksEntry, WikiLinksEntry | null>({
+  combine: (values) => values[0] ?? null,
+});
+
+/**
+ * A wiki link rendered outside the editor's own decorations (in table cells): the image of
+ * an image embed, otherwise the link with its resolved label. Null without the `wikiLinks`
+ * extension or when it doesn't resolve the target. Asks for a missing resolution; when it
+ * arrives, a transaction for which `isWikiLinkResolution` is true follows.
+ */
+export function wikiLinkElement(view: EditorView, link: ParsedWikiLink): HTMLElement | null {
+  const entry = view.state.facet(wikiLinksFacet);
+  if (!entry) return null;
+  const span = (label: string, status: WikiLinkStatus) => {
+    const element = document.createElement('span');
+    element.className = `cm-atomic-wiki-link cm-atomic-wiki-link-${status}`;
+    element.dataset.wikiLinkTarget = link.target;
+    element.textContent = label;
+    return element;
+  };
+  if (link.label && !link.embed) return span(link.label, 'resolved');
+  if (!entry.config.resolve || !shouldResolveWikiLink(entry.config, link.target)) return null;
+
+  const resolved = view.state.field(entry.field).resolved;
+  if (!resolved.has(link.target)) queueMicrotask(() => view.plugin(entry.plugin)?.resolve(link.target));
+  const target = resolved.get(link.target);
+  if (link.embed && target?.imageUrl) {
+    const image = document.createElement('img');
+    image.className = 'cm-atomic-table-cell-image';
+    image.src = target.imageUrl;
+    image.alt = link.label ?? link.target;
+    return image;
+  }
+  if (target === undefined) return span(link.label ?? link.target, 'loading');
+  return target ? span(link.label ?? (target.label.trim() || link.target), target.status ?? 'resolved') : span(link.label ?? link.target, 'missing');
+}
+
+/** Opens the wiki link clicked in an element from `wikiLinkElement`, like a click in the text. */
+export function openWikiLinkFromEvent(view: EditorView, event: MouseEvent): boolean {
+  const entry = view.state.facet(wikiLinksFacet);
+  if (!entry || event.button !== 0 || !shouldOpenFromEvent(entry.config, event)) return false;
+  const target = wikiLinkElementFromEvent(event)?.dataset.wikiLinkTarget;
+  if (!target) return false;
+  entry.config.onOpen(target);
+  return true;
+}
+
+/** The wiki link targets whose resolution arrived with the transaction. */
+export function resolvedWikiLinkTargets(transaction: Transaction): string[] {
+  return transaction.effects.flatMap((effect) => (effect.is(wikiLinkResolved) ? [effect.value.target] : []));
 }
 
 function wikiLinkEditKeymap(): Extension {
@@ -473,7 +535,7 @@ function findWikiLinksInVisibleRanges(doc: Text, ranges: readonly { from: number
   return links;
 }
 
-function findWikiLinksInLine(text: string, lineStart: number): ParsedWikiLink[] {
+export function findWikiLinksInLine(text: string, lineStart: number): ParsedWikiLink[] {
   const links: ParsedWikiLink[] = [];
   const codeSpans = inlineCodeSpans(text);
   let searchFrom = 0;
@@ -495,7 +557,8 @@ function findWikiLinksInLine(text: string, lineStart: number): ParsedWikiLink[] 
 
     const body = text.slice(open + 2, close);
     const pipe = body.indexOf('|');
-    const rawTarget = pipe === -1 ? body : body.slice(0, pipe);
+    // In a table row the alias pipe is escaped: `[[target\|alias]]`.
+    const rawTarget = pipe === -1 ? body : body.slice(0, pipe > 0 && body[pipe - 1] === '\\' ? pipe - 1 : pipe);
     const rawLabel = pipe === -1 ? null : body.slice(pipe + 1);
     const target = rawTarget.trim();
 

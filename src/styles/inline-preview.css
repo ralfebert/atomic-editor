@@ -218,13 +218,10 @@
   color: var(--atomic-editor-link-hover, #a5b4fc);
 }
 
-/* External-link icon. In prose it's a `::after` pseudo-element; inside
- * table cells it's a real `.cm-atomic-link-icon` element (a pseudo can't
- * receive a click, so the in-cell icon wouldn't open the link). Both
- * share the masked-SVG visual so the color tracks the link color via
- * `background-color`. */
-.cm-atomic-link::after,
-.cm-atomic-link-icon {
+/* External-link icon, a `::after` pseudo-element; a click in its zone
+ * opens the link (`linkIconHitTarget`). The masked SVG's color tracks
+ * the link color via `background-color`. */
+.cm-atomic-link::after {
   display: inline-block;
   width: 0.78em;
   height: 0.78em;
@@ -245,22 +242,7 @@
   content: "";
 }
 
-/* The real in-cell icon must be clickable but never selectable / part
- * of caret navigation. */
-.cm-atomic-link-icon {
-  pointer-events: auto;
-  user-select: none;
-  -webkit-user-select: none;
-}
-
-/* In cells the icon is a real element — suppress the pseudo so the icon
- * doesn't render twice. */
-.cm-atomic-table-cell-source .cm-atomic-link::after {
-  content: none;
-}
-
-.cm-atomic-link:hover::after,
-.cm-atomic-link-icon:hover {
+.cm-atomic-link:hover::after {
   background-color: color-mix(in srgb, var(--atomic-editor-link-hover, #a5b4fc) 84%, white 16%);
   opacity: 1;
 }
@@ -492,112 +474,59 @@
   background: var(--atomic-editor-code-bg, color-mix(in srgb, #2d2d2d 88%, black 12%));
 }
 
-/* Cells aren't contenteditable themselves; the inner source element
- * is. Outline the whole cell when focus lands inside so the edit
- * target reads as "the cell" even though the DOM is split. */
-.cm-atomic-table th:focus-within,
-.cm-atomic-table td:focus-within {
+/* The cell being edited, in an editor of its own. */
+.cm-atomic-table .cm-atomic-table-cell-active {
   outline: 2px solid var(--atomic-editor-accent, #7c3aed);
   outline-offset: -2px;
 }
 
-/* The editable source inside a cell — always shows the raw markdown
- * the user types, whether or not the cell also has a rendered image
- * preview below. Blank outline because the cell's :focus-within
- * ring is what signals the active edit target. */
-.cm-atomic-table-cell-source {
+/* A cell's rendered markdown (hidden while the cell is edited). */
+.cm-atomic-table-cell-content {
+  min-height: 1.2em;
+  white-space: pre-wrap;
+  word-break: break-word;
+  cursor: text;
+}
+
+.cm-atomic-table-cell-active > .cm-atomic-table-cell-content {
+  display: none;
+}
+
+/* The cell editor blends into the cell: no padding, background or
+ * scrolling of its own (the main editor's theme rules reach into it, so
+ * these need the extra specificity). */
+.cm-atomic-table .cm-editor,
+.cm-atomic-table .cm-editor.cm-focused {
+  background: transparent;
   outline: none;
+  font: inherit;
+}
+
+.cm-atomic-table .cm-editor .cm-scroller {
+  font: inherit;
+  line-height: inherit;
+  overflow: visible;
+}
+
+.cm-atomic-table .cm-editor .cm-content {
+  padding: 0;
   min-height: 1.2em;
   white-space: pre-wrap;
   word-break: break-word;
 }
 
-/* Inline-mark delimiters (`**`, `__`, `*`, `_`, `~~`, `[`, `]`, `(`, `)`,
- * URLs) inside table cells. Hidden by default so the reader sees only
- * the rendered content — bold text without `**`, link text without
- * brackets or URL. The delimiters remain in the DOM (so textContent
- * round-trips to the raw markdown on input) but take zero space and
- * the caret can't navigate into them.
- *
- * When the caret enters a mark wrap, JS adds `active` and the
- * descendant delimiters reveal — so the user can actually edit them.
- * Nested marks (bold-containing-italic) all reveal together when any
- * of them contains the caret, because the JS walks ancestors. */
-.cm-atomic-table-cell-source .cm-atomic-mark {
-  display: none;
+.cm-atomic-table .cm-editor .cm-line {
+  padding: 0;
 }
 
-.cm-atomic-table-cell-source .cm-atomic-strong-wrap.active > .cm-atomic-mark,
-.cm-atomic-table-cell-source .cm-atomic-em-wrap.active > .cm-atomic-mark,
-.cm-atomic-table-cell-source .cm-atomic-strike-wrap.active > .cm-atomic-mark,
-.cm-atomic-table-cell-source .cm-atomic-highlight-wrap.active > .cm-atomic-mark,
-.cm-atomic-table-cell-source .cm-atomic-link-wrap.active > .cm-atomic-mark {
-  display: inline;
-  color: var(--atomic-editor-fg-faint, #666);
-  font-weight: normal;
-  font-style: normal;
-  text-decoration: none;
-}
-
-/* Link URL: monospace hint + size cut so a long URL doesn't dominate
- * the cell's width once its wrap becomes active. */
-.cm-atomic-table-cell-source .cm-atomic-link-wrap.active > .cm-atomic-link-url {
-  font-family: var(--atomic-editor-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 0.88em;
-}
-
-.cm-atomic-table-cell-source .cm-atomic-highlight {
-  background: color-mix(in srgb, var(--atomic-editor-accent-bright, #a78bfa) 20%, transparent 80%);
-  border-radius: 0.18em;
-  color: var(--atomic-editor-fg, #dcddde);
-  box-decoration-break: clone;
-  -webkit-box-decoration-break: clone;
-}
-
-/* Rendered image preview strip below the source text. Mirrors how
- * block-level images render outside a table: the `![alt](url)`
- * markdown is the source of truth, but the user sees the image in
- * the resting state — the raw markdown only appears when the cell
- * is focused for editing (see :focus-within rule below). */
-.cm-atomic-table-cell-preview {
-  margin-top: 0.35em;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.3em;
-  user-select: none;
-}
-
-/* Mirror the block-image invariant from outside tables: on an
- * inactive cell, the raw `![alt](url)` markdown hides and only the
- * rendered image shows. Focus the cell (click or Tab) to bring the
- * source back so it can be edited.
- *
- * We visually hide the source without `display: none` so it stays in
- * the DOM and remains focusable — Tab nav calls `source.focus()`
- * explicitly and would silently fail on a display:none element. The
- * position:absolute + zero-size pattern keeps the element interactive
- * while taking no visible space. */
-.cm-atomic-table th[data-has-image]:not(:focus-within) .cm-atomic-table-cell-source,
-.cm-atomic-table td[data-has-image]:not(:focus-within) .cm-atomic-table-cell-source {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  opacity: 0;
-  pointer-events: none;
-  white-space: nowrap;
-}
-
-/* Inline images inside table cells. Capped so a tall image doesn't
- * balloon a single row into half the viewport. Users who want larger
- * in-cell images can do without for now — we'd need Obsidian's
- * `[[file|width]]` alias syntax to make it controllable. */
+/* Images inside table cells (`![alt](url)`, `![[image.png]]`), capped
+ * so a tall image doesn't balloon a row. (Not `max-width: 100%`: in an
+ * auto-width table the image's own width then sets the column's.) */
 .cm-atomic-table-cell-image {
   display: block;
   max-width: 14em;
   max-height: 5em;
   border-radius: 0.2em;
-  cursor: pointer;
 }
 
 /* Table context menu — right-click a cell to insert / delete rows
@@ -827,13 +756,12 @@
  * so the text gets the pointer cursor too — for both inline links and
  * links rendered inside table cells. */
 .cm-atomic-readonly .cm-atomic-link,
-.cm-atomic-readonly .cm-atomic-wiki-link,
-.cm-atomic-readonly .cm-atomic-link-wrap {
+.cm-atomic-readonly .cm-atomic-wiki-link {
   cursor: pointer;
 }
 
 /* Table cells are inert: no caret, no text cursor. */
-.cm-atomic-readonly .cm-atomic-table-cell-source {
+.cm-atomic-readonly .cm-atomic-table-cell-content {
   cursor: default;
 }
 

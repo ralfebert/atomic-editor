@@ -37,7 +37,7 @@ export const MARKDOWN_CONTRACTS: readonly MarkdownContractCase[] = [
     containsText: ['glow'],
     selectors: [
       {
-        selector: '.cm-atomic-table-cell-source .cm-atomic-highlight',
+        selector: '.cm-atomic-table-cell-content .cm-atomic-highlight',
         count: 1,
         text: 'glow',
       },
@@ -48,7 +48,7 @@ export const MARKDOWN_CONTRACTS: readonly MarkdownContractCase[] = [
     markdown: '| Value |\n| --- |\n| ===not highlighted=== |',
     containsText: ['===not highlighted==='],
     selectors: [
-      { selector: '.cm-atomic-table-cell-source .cm-atomic-highlight', count: 0 },
+      { selector: '.cm-atomic-table-cell-content .cm-atomic-highlight', count: 0 },
     ],
   },
   {

@@ -38,47 +38,39 @@ afterEach(() => {
 
 const TABLE = '| A | B |\n| --- | --- |\n| 1 | 2 |';
 
+/** Whether clicking a table cell edits it (in an editor of its own). */
+function clickEditsCell(host: HTMLElement): boolean {
+  const cell = host.querySelector<HTMLElement>('.cm-atomic-table td');
+  if (!cell) return false;
+  act(() => {
+    cell.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+  });
+  return cell.classList.contains('cm-atomic-table-cell-active') && cell.querySelector('.cm-editor') != null;
+}
+
 describe('read-only mode', () => {
   it('renders table cells non-editable when read-only', () => {
     const { host } = mount({ markdownSource: TABLE, readOnly: true });
-    const sources = host.querySelectorAll<HTMLElement>(
-      '.cm-atomic-table-cell-source',
-    );
-    expect(sources.length).toBeGreaterThan(0);
-    for (const source of sources) {
-      expect(source.isContentEditable).toBe(false);
-    }
+    expect(host.querySelectorAll('.cm-atomic-table-cell-content').length).toBe(4);
+    expect(clickEditsCell(host)).toBe(false);
   });
 
   it('keeps table cells editable in the default (editable) mode', () => {
     const { host } = mount({ markdownSource: TABLE });
-    const source = host.querySelector<HTMLElement>(
-      '.cm-atomic-table-cell-source',
-    );
-    expect(source).not.toBeNull();
-    expect(source?.isContentEditable).toBe(true);
+    expect(clickEditsCell(host)).toBe(true);
   });
 
   it('toggles table cell editability in place when the prop flips', () => {
     const { host, rerender } = mount({ markdownSource: TABLE, readOnly: false });
-    expect(
-      host.querySelector<HTMLElement>('.cm-atomic-table-cell-source')
-        ?.isContentEditable,
-    ).toBe(true);
+    expect(clickEditsCell(host)).toBe(true);
 
     rerender({ markdownSource: TABLE, readOnly: true });
-    const cells = host.querySelectorAll<HTMLElement>(
-      '.cm-atomic-table-cell-source',
-    );
-    expect(cells.length).toBeGreaterThan(0);
-    for (const cell of cells) expect(cell.isContentEditable).toBe(false);
+    expect(host.querySelector('.cm-atomic-table-cell-active')).toBeNull();
+    expect(clickEditsCell(host)).toBe(false);
 
     // ...and back.
     rerender({ markdownSource: TABLE, readOnly: false });
-    expect(
-      host.querySelector<HTMLElement>('.cm-atomic-table-cell-source')
-        ?.isContentEditable,
-    ).toBe(true);
+    expect(clickEditsCell(host)).toBe(true);
   });
 
   it('toggles read-only through the imperative handle', () => {
@@ -88,21 +80,13 @@ describe('read-only mode', () => {
     const { host } = mount({ markdownSource: TABLE, editorHandleRef: handleRef });
     const content = host.querySelector<HTMLElement>('.cm-content');
     expect(content?.isContentEditable).toBe(true);
-    expect(
-      host.querySelector<HTMLElement>('.cm-atomic-table-cell-source')
-        ?.isContentEditable,
-    ).toBe(true);
 
     act(() => handleRef.current?.setReadOnly(true));
     expect(content?.isContentEditable).toBe(false);
     expect(host.querySelector('.cm-editor')?.classList).toContain(
       'cm-atomic-readonly',
     );
-    for (const cell of host.querySelectorAll<HTMLElement>(
-      '.cm-atomic-table-cell-source',
-    )) {
-      expect(cell.isContentEditable).toBe(false);
-    }
+    expect(clickEditsCell(host)).toBe(false);
 
     act(() => handleRef.current?.setReadOnly(false));
     expect(content?.isContentEditable).toBe(true);
@@ -171,12 +155,11 @@ describe('read-only mode', () => {
       onLinkClick,
     });
 
-    const wrap = host.querySelector<HTMLElement>('.cm-atomic-link-wrap');
-    expect(wrap).not.toBeNull();
-    expect(wrap?.dataset.url).toBe('https://example.com/docs');
+    const link = host.querySelector<HTMLElement>('.cm-atomic-table .cm-atomic-link');
+    expect(link).not.toBeNull();
+    expect(link?.dataset.url).toBe('https://example.com/docs');
     // Click the link text, not the trailing icon.
-    const textTarget =
-      wrap?.querySelector<HTMLElement>(':not(.cm-atomic-link-icon)') ?? wrap;
+    const textTarget = link?.firstElementChild;
     act(() => {
       textTarget?.dispatchEvent(
         new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }),

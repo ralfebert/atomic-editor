@@ -209,7 +209,7 @@ describe('AtomicCodeMirrorEditor', () => {
     );
 
     const highlight = host.querySelector(
-      '.cm-atomic-table-cell-source .cm-atomic-highlight',
+      '.cm-atomic-table-cell-content .cm-atomic-highlight',
     );
     expect(highlight).not.toBeNull();
     expect(highlight?.textContent).toContain('glow');
