@@ -312,6 +312,24 @@
   white-space: normal;
 }
 
+/* Fenced code rendered by a renderer, e.g. a diagram (src/code-block-renderers.ts) */
+.cm-atomic-rendered-code {
+  padding: 0.35em 0;
+  cursor: text;
+  white-space: normal;
+  overflow-x: auto;
+}
+.cm-atomic-rendered-code svg {
+  max-width: 100%;
+  height: auto;
+}
+.cm-atomic-rendered-code-error {
+  font-family: var(--atomic-editor-font-mono);
+  font-size: 0.85em;
+  color: var(--atomic-editor-fg-muted);
+  white-space: pre-wrap;
+}
+
 .cm-atomic-image img {
   display: block;
   max-width: 100%;
