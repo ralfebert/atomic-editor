@@ -82,6 +82,11 @@ export const atomicEditorTheme: Extension = EditorView.theme(
       border: '1px solid var(--atomic-editor-border, #3d3d3d)',
       borderRadius: '6px',
     },
+    // UI, not text: the system font, like a menu.
+    '.cm-tooltip.cm-tooltip-autocomplete > ul': {
+      fontFamily: 'var(--atomic-editor-ui-font, system-ui, sans-serif)',
+      fontSize: '0.8125rem',
+    },
     '.cm-panels': {
       backgroundColor: 'var(--atomic-editor-bg-panel, #252525)',
       color: 'var(--atomic-editor-fg, #dcddde)',

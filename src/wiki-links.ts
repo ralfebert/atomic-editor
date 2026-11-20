@@ -318,14 +318,16 @@ async function completionSource(
     if (context.aborted) return null;
   }
 
-  const suggestions = dedupeSuggestions(await config.suggest(query)).slice(0, config.maxSuggestions ?? 12);
+  const all = dedupeSuggestions(await config.suggest(query));
   if (context.aborted) return null;
+  const suggestions = all.slice(0, config.maxSuggestions ?? 12);
 
   return {
     from: match.from + 2,
     to: context.pos,
     options: suggestions.map((suggestion) => toCompletion(suggestion, config)),
-    validFor: /^[^\]\n|]*$/,
+    // A cut-off list lacks matches of a longer query: then ask again while typing.
+    validFor: suggestions.length < all.length ? undefined : /^[^\]\n|]*$/,
   };
 }
 

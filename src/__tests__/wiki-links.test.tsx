@@ -8,6 +8,7 @@ import {
   type Extension,
 } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
+import { currentCompletions, startCompletion } from '@codemirror/autocomplete';
 import { AtomicCodeMirrorEditor } from '../AtomicCodeMirrorEditor';
 import { readOnlyExtension } from '../read-only';
 import { wikiLinks } from '../wiki-links';
@@ -235,5 +236,22 @@ describe('wikiLinks', () => {
     expect(event.defaultPrevented).toBe(true);
     expect(view.state.doc.toString()).toBe(doc);
     expect(view.state.selection.main.head).toBe('Before [[missing-target'.length);
+  });
+
+  it('asks for suggestions again while typing when the list was cut off', async () => {
+    const notes = Array.from({ length: 20 }, (_, i) => `Note ${i + 1}`);
+    const suggest = vi.fn(async (query: string) =>
+      notes.filter((note) => note.includes(query)).map((note) => ({ target: note, label: note })),
+    );
+    const view = makeView('[[', [wikiLinks({ suggest, maxSuggestions: 3, debounceMs: 0 })], { anchor: 2 });
+    const labels = async (expected: string[]) => {
+      await vi.waitFor(() => expect(currentCompletions(view.state).map((c) => c.label)).toEqual(expected));
+    };
+
+    startCompletion(view);
+    await labels(['Note 1', 'Note 2', 'Note 3']);
+    view.dispatch({ changes: { from: 2, insert: '17' }, selection: { anchor: 4 }, userEvent: 'input.type' });
+    await labels(['Note 17']);
+    expect(suggest).toHaveBeenLastCalledWith('17');
   });
 });
