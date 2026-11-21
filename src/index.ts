@@ -16,10 +16,10 @@ export { imageBlocks } from './image-blocks';
 export { htmlBlocks } from './html-blocks';
 export { codeBlockRenderers } from './code-block-renderers';
 export type { CodeBlockRenderer } from './code-block-renderers';
-export { TABLE_CELL_BLOCK_SYNTAX, tablePosAtCoords, tables } from './table-widget';
+export { TABLE_CELL_BLOCK_SYNTAX, renderCellContent, tablePosAtCoords, tables } from './table-widget';
 export type { TablesConfig } from './table-widget';
 export { frontmatterProperties } from './frontmatter-properties';
-export { wikiLinks } from './wiki-links';
+export { openWikiLinkFromEvent, resolvedWikiLinkTargets, wikiLinks } from './wiki-links';
 export type {
   WikiLinkResolvedTarget,
   WikiLinkStatus,
