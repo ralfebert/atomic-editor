@@ -952,14 +952,14 @@ const inlinePreviewPlugin = ViewPlugin.fromClass(
 );
 
 // CM6's drawSelection layer intentionally sits behind `.cm-content`. That is
-// normally ideal—the rectangle is behind the glyphs—but an opaque fenced-code
-// line background also sits between the layer and the glyphs, hiding the
-// selection completely. Mirror only the selected portions of FencedCode as
-// inline marks so their background paints above the block and below its text.
-// This plugin stays separate from inlinePreviewPlugin because mouse selection
-// must repaint live even while preview decorations are frozen for click-jitter
-// prevention.
-function fencedCodeSelectionDecorations(view: EditorView): DecorationSet {
+// normally ideal—the rectangle is behind the glyphs—but the opaque background
+// of fenced-code lines and inline-code marks also sits between the layer and
+// the glyphs, hiding the selection completely. Mirror only the selected
+// portions of FencedCode and InlineCode as inline marks so their background
+// paints above the code background and below its text. This plugin stays
+// separate from inlinePreviewPlugin because mouse selection must repaint live
+// even while preview decorations are frozen for click-jitter prevention.
+function codeSelectionDecorations(view: EditorView): DecorationSet {
   const selections = view.state.selection.ranges.filter((range) => !range.empty);
   if (selections.length === 0) return Decoration.none;
 
@@ -973,12 +973,12 @@ function fencedCodeSelectionDecorations(view: EditorView): DecorationSet {
       from: selection.from,
       to: selection.to,
       enter(node) {
-        if (node.name !== 'FencedCode') return;
+        if (node.name !== 'FencedCode' && node.name !== 'InlineCode') return;
         const from = Math.max(node.from, selection.from);
         const to = Math.min(node.to, selection.to);
         if (from < to) {
           ranges.push(
-            Decoration.mark({ class: 'cm-atomic-fenced-selection' }).range(from, to),
+            Decoration.mark({ class: 'cm-atomic-code-selection' }).range(from, to),
           );
         }
         return false;
@@ -988,17 +988,17 @@ function fencedCodeSelectionDecorations(view: EditorView): DecorationSet {
   return Decoration.set(ranges, true);
 }
 
-const fencedCodeSelectionPlugin = ViewPlugin.fromClass(
+const codeSelectionPlugin = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
 
     constructor(view: EditorView) {
-      this.decorations = fencedCodeSelectionDecorations(view);
+      this.decorations = codeSelectionDecorations(view);
     }
 
     update(update: ViewUpdate) {
       if (update.docChanged || update.selectionSet) {
-        this.decorations = fencedCodeSelectionDecorations(update.view);
+        this.decorations = codeSelectionDecorations(update.view);
       }
     }
   },
@@ -1126,8 +1126,10 @@ export function inlinePreview(config: InlinePreviewConfig = {}): Extension {
   const { onLinkClick = defaultOnLinkClick } = config;
   return [
     previewFrozenField,
+    // Before inlinePreviewPlugin: higher-precedence marks become the inner
+    // DOM nodes, so the selection paints inside the inline-code chip.
+    codeSelectionPlugin,
     inlinePreviewPlugin,
-    fencedCodeSelectionPlugin,
     freezeMousePlugin,
     treeProgressPlugin,
     makeLinkClickHandler(onLinkClick),

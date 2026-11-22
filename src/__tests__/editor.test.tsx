@@ -230,8 +230,28 @@ describe('AtomicCodeMirrorEditor', () => {
       view?.dispatch({ selection: { anchor: from, head: from + 'selected'.length } });
     });
 
-    const selection = host.querySelector('.cm-atomic-fenced-selection');
+    const selection = host.querySelector('.cm-atomic-code-selection');
     expect(selection).not.toBeNull();
     expect(selection?.textContent).toBe('selected');
+  });
+
+  it('paints selected inline code inside the code chip', () => {
+    const markdown = 'see `inline-code` here';
+    const { host } = mount(
+      <AtomicCodeMirrorEditor markdownSource={markdown} />,
+    );
+    const editor = host.querySelector<HTMLElement>('.cm-editor');
+    expect(editor).not.toBeNull();
+    const view = EditorView.findFromDOM(editor!);
+    expect(view).not.toBeNull();
+
+    act(() => {
+      view?.dispatch({ selection: { anchor: 0, head: markdown.indexOf('-code') } });
+    });
+
+    const selection = host.querySelector('.cm-atomic-code-selection');
+    expect(selection).not.toBeNull();
+    expect(selection?.textContent).toBe('inline');
+    expect(selection?.closest('.cm-atomic-inline-code')).not.toBeNull();
   });
 });

@@ -28,7 +28,7 @@ test('@smoke fenced-code backdrop stays behind a dragged text selection', async 
 
   const selection = page.locator('.cm-selectionBackground').first();
   await expect(selection).toBeVisible();
-  const selectedCode = page.locator('.cm-atomic-fenced-selection');
+  const selectedCode = page.locator('.cm-atomic-code-selection');
   // Assert before pointerup: the duplicate paint must track the drag live,
   // even though the rest of inline preview is frozen until release.
   await expect(selectedCode).not.toHaveCount(0);
