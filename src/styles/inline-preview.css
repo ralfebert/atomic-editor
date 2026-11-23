@@ -116,6 +116,34 @@
   color: var(--atomic-editor-fg-muted, #888);
 }
 
+/* Callouts (callouts.ts): instead of the rail a box in the type's color
+ * (`--atomic-callout-color`, RGB), from the backgrounds of its lines.
+ * Translucent, so the selection drawn behind the content shows through. */
+.cm-line.cm-atomic-callout {
+  padding: 0 1em;
+  border-left: none;
+  background: rgba(var(--atomic-callout-color), 0.1);
+  color: var(--atomic-editor-fg, inherit);
+}
+.cm-line.cm-atomic-callout-title {
+  padding-top: 0.6em;
+  padding-bottom: 0.2em;
+  border-radius: 6px 6px 0 0;
+  color: rgb(var(--atomic-callout-color));
+  font-weight: 600;
+}
+.cm-line.cm-atomic-callout-last {
+  padding-bottom: 0.6em;
+  border-bottom-left-radius: 6px;
+  border-bottom-right-radius: 6px;
+}
+.cm-atomic-callout-icon svg {
+  width: 1.05em;
+  height: 1.05em;
+  margin-right: 0.4em;
+  vertical-align: -0.17em;
+}
+
 /* Fenced-code lines — subtle backdrop plus a left rail so the block
  * reads as a contained unit. The rail is an *inset box-shadow*, not a
  * border, so it adds no width and never perturbs the line-box geometry

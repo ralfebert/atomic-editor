@@ -20,6 +20,7 @@ import {
 } from '@codemirror/view';
 import { treeGrowthEffect, treeProgressPlugin } from './tree-progress';
 import { readOnlyFacet } from './read-only';
+import { decorateCallout } from './callouts';
 
 // Inline preview — the Obsidian "Live Preview" model.
 //
@@ -474,6 +475,9 @@ function buildInlineDecorations(view: EditorView): DecorationSet {
           const line = doc.line(n);
           ranges.push(Decoration.line({ class: lineClass }).range(line.from));
         }
+      }
+      if (node.name === 'Blockquote') {
+        decorateCallout(node.node, doc, activeLines, ranges);
       }
 
       const markClass = INLINE_MARK_CLASS[node.name];

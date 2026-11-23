@@ -48,6 +48,7 @@ import {
   extendEmphasisPair,
   startAsteriskList,
 } from './edit-helpers';
+import { calloutSyntax } from './callouts';
 import { frontmatter } from './frontmatter';
 import { frontmatterProperties } from './frontmatter-properties';
 import { imageBlocks } from './image-blocks';
@@ -355,7 +356,7 @@ export function AtomicCodeMirrorEditor({
           markdown({
             base: markdownLanguage,
             codeLanguages: [...codeLanguages],
-            extensions: [highlightMarkdown, frontmatter, ...markdownExtensions],
+            extensions: [highlightMarkdown, frontmatter, calloutSyntax, ...markdownExtensions],
           }),
           // Extend closeBrackets to markdown's symmetric delimiters.
           markdownLanguage.data.of({
