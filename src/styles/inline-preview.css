@@ -918,6 +918,17 @@
   color: var(--atomic-editor-fg, #dcddde);
   outline: none;
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* Values the grid can't edit (nested maps, anchors, tags): their YAML,
+ * read-only. */
+.cm-atomic-fm-source {
+  font-family: var(--atomic-editor-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.92em;
+  color: var(--atomic-editor-fg-muted, #888);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .cm-atomic-fm-key:focus,

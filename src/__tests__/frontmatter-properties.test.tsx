@@ -147,18 +147,105 @@ describe('frontmatter properties widget', () => {
     expect(host.querySelector('.cm-atomic-fm-add')).not.toBeNull();
   });
 
-  it('falls back to styled raw text for YAML it cannot represent', () => {
-    const nested = '---\nparent:\n  child: 1\n---\n\nBody.\n';
+  it('shows values it cannot edit as read-only YAML source', () => {
+    const nested = '---\nparent:\n  child: 1\nref: &a x\n---\n\nBody.\n';
     const { host, handle } = mount(nested);
-    expect(host.querySelector('.cm-atomic-fm')).toBeNull();
-    expect(host.querySelectorAll('.cm-line.cm-atomic-frontmatter').length).toBe(4);
+    const sources = host.querySelectorAll('.cm-atomic-fm-source');
+    expect(Array.from(sources).map((el) => el.textContent)).toEqual(['  child: 1', '&a x']);
     expect(handle.current?.getMarkdown()).toBe(nested);
+  });
+
+  it('falls back to styled raw text for invalid YAML', () => {
+    const invalid = '---\ntitle: [unclosed\n---\n\nBody.\n';
+    const { host, handle } = mount(invalid);
+    expect(host.querySelector('.cm-atomic-fm')).toBeNull();
+    expect(host.querySelectorAll('.cm-line.cm-atomic-frontmatter').length).toBe(3);
+    expect(handle.current?.getMarkdown()).toBe(invalid);
   });
 
   it('falls back to raw text for unclosed frontmatter', () => {
     const { host } = mount('---\ntitle: typing');
     expect(host.querySelector('.cm-atomic-fm')).toBeNull();
     expect(host.querySelectorAll('.cm-line.cm-atomic-frontmatter').length).toBe(2);
+  });
+
+  const YAML_DOC = `---
+title: "Quoted: yes"
+# a comment
+
+answer: |-
+  Line one.
+
+  Line three.
+tags:
+  - one
+  - 'two'
+count: 8
+---
+Body.
+`;
+
+  it('reads block scalars, block lists, comments and blank lines', () => {
+    const { host, handle } = mount(YAML_DOC);
+    const rows = host.querySelectorAll('.cm-atomic-fm-row');
+    expect(Array.from(rows).map((r) => r.querySelector('.cm-atomic-fm-key')?.textContent)).toEqual([
+      'title',
+      'answer',
+      'tags',
+      'count',
+    ]);
+    const scalars = Array.from(host.querySelectorAll('.cm-atomic-fm-scalar')).map((el) => el.textContent);
+    expect(scalars).toEqual(['Quoted: yes', 'Line one.\n\nLine three.', '8']);
+    expect(Array.from(host.querySelectorAll('.cm-atomic-fm-chip')).map((el) => el.textContent)).toEqual([
+      'one×',
+      'two×',
+    ]);
+    expect(handle.current?.getMarkdown()).toBe(YAML_DOC);
+  });
+
+  it('editing a block scalar keeps its style and the neighbors', () => {
+    const { host, handle } = mount(YAML_DOC);
+    const scalar = host.querySelectorAll<HTMLElement>('.cm-atomic-fm-scalar')[1];
+    typeInto(scalar, 'Line one.\nLine two.');
+    expect(handle.current?.getMarkdown()).toBe(
+      YAML_DOC.replace('|-\n  Line one.\n\n  Line three.', '|-\n  Line one.\n  Line two.'),
+    );
+  });
+
+  it('editing a quoted scalar keeps the quotes', () => {
+    const { host, handle } = mount(YAML_DOC);
+    typeInto(host.querySelector<HTMLElement>('.cm-atomic-fm-scalar')!, 'Quoted: no');
+    expect(handle.current?.getMarkdown()).toBe(YAML_DOC.replace('"Quoted: yes"', '"Quoted: no"'));
+  });
+
+  it('keeps numbers bare', () => {
+    const { host, handle } = mount(YAML_DOC);
+    typeInto(host.querySelectorAll<HTMLElement>('.cm-atomic-fm-scalar')[2], '9');
+    expect(handle.current?.getMarkdown()).toBe(YAML_DOC.replace('count: 8', 'count: 9'));
+  });
+
+  it('a line break turns a plain value into a block scalar', () => {
+    const { host, handle } = mount(DOC);
+    typeInto(host.querySelector<HTMLElement>('.cm-atomic-fm-scalar')!, 'Spike\nPlan');
+    expect(handle.current?.getMarkdown()).toBe(DOC.replace('title: Spike Plan', 'title: |-\n  Spike\n  Plan'));
+  });
+
+  it('removing a chip of a block list keeps the block style and the other items', () => {
+    const { host, handle } = mount(YAML_DOC);
+    click(host.querySelector<HTMLElement>('.cm-atomic-fm-chip-x')!);
+    expect(handle.current?.getMarkdown()).toBe(YAML_DOC.replace("  - one\n  - 'two'", "  - 'two'"));
+  });
+
+  it('removes a multi-line property with all its lines', () => {
+    const { host, handle } = mount(YAML_DOC);
+    click(host.querySelectorAll<HTMLElement>('.cm-atomic-fm-remove')[1]);
+    expect(handle.current?.getMarkdown()).toBe(YAML_DOC.replace('answer: |-\n  Line one.\n\n  Line three.\n', ''));
+  });
+
+  it('renaming a key keeps the value untouched', () => {
+    const { host, handle } = mount(YAML_DOC);
+    typeInto(host.querySelectorAll<HTMLElement>('.cm-atomic-fm-key')[1], 'reply');
+    expect(handle.current?.getMarkdown()).toBe(YAML_DOC.replace('answer: |-', 'reply: |-'));
   });
 
   it('toggles to raw source and back', () => {

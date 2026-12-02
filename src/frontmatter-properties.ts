@@ -9,14 +9,18 @@
 // Decoration.replace, structure-only widget equality so the DOM (and
 // caret) survives per-keystroke rebuilds, IME-safe contenteditable
 // cells — with one deliberate difference: table edits re-serialize the
-// whole table range, but property edits dispatch *single-line* changes.
-// Frontmatter is metadata consumers diff against; editing one value
-// must never rewrite the bytes of a neighboring line.
+// whole table range, but a property edit replaces only the source of
+// the edited key or value. Frontmatter is metadata consumers diff
+// against; editing one value must never rewrite the bytes of a
+// neighboring property, a comment or a blank line.
 //
-// Fallback contract: anything this widget can't faithfully represent
-// (nested maps, block scalars, comments, blank lines, unclosed fence)
-// renders as the raw styled text instead. The widget only appears when
-// every line inside the fences is a simple `key: value`.
+// The block is parsed with the `yaml` package, which gives every node
+// its source range. Scalars (plain, quoted, block `|` / `>`) are
+// editable text cells, sequences of scalars are chips; values the grid
+// can't represent (nested maps, anchors, aliases, tags) show their YAML
+// source read-only — the `{ }` toggle edits them. The whole block falls
+// back to the raw styled text only when it isn't a valid YAML mapping
+// or the closing fence is missing.
 import { syntaxTree } from '@codemirror/language';
 import {
   EditorSelection,
@@ -29,15 +33,29 @@ import type { EditorState, Extension, Range } from '@codemirror/state';
 import { Decoration, EditorView, keymap, WidgetType } from '@codemirror/view';
 import type { DecorationSet } from '@codemirror/view';
 import type { SyntaxNode } from '@lezer/common';
+import { Document, isMap, isScalar, isSeq, parseDocument, Pair, Scalar, YAMLMap, YAMLSeq } from 'yaml';
+import type { Node as YamlNode, ToStringOptions } from 'yaml';
 
 // ---- model ----------------------------------------------------------
 
+type RowKind = 'scalar' | 'list' | 'source';
+
 interface PropertyRow {
   key: string;
-  /** Raw value text after the colon, trimmed. Verbatim from the doc. */
-  value: string;
-  /** Parsed entries when `value` is a simple inline list `[a, b]`. */
-  items: string[] | null;
+  kind: RowKind;
+  /** scalar: the value as shown and edited (plain scalars as written,
+   * quoted and block scalars decoded); source: the value's YAML. */
+  text: string;
+  /** list: the items as shown. */
+  items: string[];
+  /** The parsed value, the base an edit is serialized from (keeps the
+   * quoting / block style of the original). */
+  value: YamlNode | null;
+  /** Absolute doc offsets: start and end of the key, end of the value
+   * (trailing blanks and line breaks excluded). */
+  from: number;
+  keyTo: number;
+  to: number;
 }
 
 interface FrontmatterModel {
@@ -46,36 +64,60 @@ interface FrontmatterModel {
 
 const CLOSE_FENCE = /^---[ \t]*$/;
 
-// A value is chip-rendered only when it's an inline list simple enough
-// to split on commas without a real YAML tokenizer. Quotes or nested
-// brackets push the row back to scalar display of the raw text.
-function parseItems(value: string): string[] | null {
-  const m = /^\[(.*)\]$/.exec(value);
-  if (!m) return null;
-  const inner = m[1];
-  if (inner.trim() === '') return [];
-  if (/["'\[\]{}]/.test(inner)) return null;
-  return inner.split(',').map((s) => s.trim());
+// Duplicate keys stay editable (renaming one key into another
+// mid-typing must not drop the grid).
+const PARSE_OPTIONS = { uniqueKeys: false } as const;
+
+/** Shown text of a scalar: plain scalars as written (`8`, `true`,
+ * `2026-12-02`), all others as their string value. */
+function scalarText(node: Scalar): string {
+  if (node.type === 'PLAIN') return node.source ?? String(node.value ?? '');
+  return String(node.value ?? '');
 }
 
-// One frontmatter line → one row, or null if the line is anything but
-// a simple top-level `key: value`. Nulls make the whole block fall
-// back to raw text — never guess at YAML we might re-serialize wrong.
-function parseRow(text: string): PropertyRow | null {
-  if (text.length === 0) return null;
-  const colon = text.indexOf(':');
-  if (colon <= 0) return null;
-  const key = text.slice(0, colon);
-  // No leading whitespace (nested mapping), no comment, no list item,
-  // no quoted/flow keys — those all have re-serialization semantics a
-  // grid row can't honor.
-  if (/^[\s#-]/.test(key) || /["'{}\[\]]/.test(key) || /\s$/.test(key)) return null;
-  const rest = text.slice(colon + 1);
-  if (rest !== '' && !/^[ \t]/.test(rest)) return null;
-  const value = rest.trim();
-  if (value.startsWith('#')) return null; // whole value is a comment
-  if (/\s#/.test(value)) return null; // trailing comment — raw fallback
-  return { key, value, items: parseItems(value) };
+function isEditableScalar(node: unknown): node is Scalar {
+  return isScalar(node) && !node.tag && !node.anchor;
+}
+
+function trimEndOffset(text: string, from: number, to: number): number {
+  while (to > from && /\s/.test(text[to - 1])) to--;
+  return to;
+}
+
+function parseRow(pair: Pair, text: string, base: number): PropertyRow | null {
+  const key = pair.key;
+  // Keys the grid can't show as one line of text — complex, tagged or
+  // block keys — make the whole block fall back to raw text.
+  if (!isEditableScalar(key) || !key.range) return null;
+  if (key.type === 'BLOCK_LITERAL' || key.type === 'BLOCK_FOLDED') return null;
+  const keyText = String(key.value);
+  const from = base + key.range[0];
+  const keyTo = base + key.range[1];
+  const value = pair.value as YamlNode | null;
+  const valueTo = value?.range ? trimEndOffset(text, value.range[0], value.range[1]) : key.range[1];
+  const to = Math.max(keyTo, base + valueTo);
+  const row = { key: keyText, value, from, keyTo, to, items: [] as string[] };
+
+  if (value === null || isEditableScalar(value)) {
+    return { ...row, kind: 'scalar', text: value ? scalarText(value) : '' };
+  }
+  if (
+    isSeq(value) &&
+    !value.tag &&
+    !value.anchor &&
+    value.items.every(
+      (item) =>
+        isEditableScalar(item) && item.type !== 'BLOCK_LITERAL' && item.type !== 'BLOCK_FOLDED',
+    )
+  ) {
+    return { ...row, kind: 'list', text: '', items: (value.items as Scalar[]).map(scalarText) };
+  }
+  // Everything after the colon, e.g. a nested map on the next lines.
+  const source = text
+    .slice(key.range[1], valueTo)
+    .replace(/^[ \t]*:[ \t]*/, '')
+    .replace(/^\r?\n/, '');
+  return { ...row, kind: 'source', text: source };
 }
 
 function parseModel(state: EditorState, node: SyntaxNode): FrontmatterModel | null {
@@ -86,9 +128,15 @@ function parseModel(state: EditorState, node: SyntaxNode): FrontmatterModel | nu
   // the user is mid-typing; leave the raw text alone.
   if (startLine.number === endLine.number) return null;
   if (!CLOSE_FENCE.test(endLine.text)) return null;
+  const base = startLine.to + 1;
+  const text = doc.sliceString(base, endLine.from);
+  const yaml = parseDocument(text, PARSE_OPTIONS);
+  if (yaml.errors.length > 0) return null;
+  if (yaml.contents === null) return { rows: [] };
+  if (!isMap(yaml.contents) || yaml.contents.flow) return null;
   const rows: PropertyRow[] = [];
-  for (let n = startLine.number + 1; n < endLine.number; n++) {
-    const row = parseRow(doc.line(n).text);
+  for (const pair of yaml.contents.items) {
+    const row = parseRow(pair as Pair, text, base);
     if (!row) return null;
     rows.push(row);
   }
@@ -97,28 +145,72 @@ function parseModel(state: EditorState, node: SyntaxNode): FrontmatterModel | nu
 
 // ---- serialization --------------------------------------------------
 
-// Quote a scalar only when writing it bare would change its meaning or
-// get misparsed by our own parseRow. Values the user typed that are
-// already fine (numbers, plain words, dates) pass through verbatim.
-const NEEDS_QUOTE = /^[\s"'#\[\]{}>|*&!%@`,-]|:[ \t]|:$|[ \t]#|\s$/;
+// No line folding, `[a, b]` without padding: what a person would type.
+const STRINGIFY: ToStringOptions = { lineWidth: 0, flowCollectionPadding: false };
 
-function serializeScalar(value: string): string {
-  if (value === '') return '';
-  if (!NEEDS_QUOTE.test(value)) return value;
-  return '"' + value.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+function serializeKey(key: string): string {
+  return new Document(new Scalar(key)).toString(STRINGIFY).trimEnd();
 }
 
-function serializeItems(items: string[]): string {
-  return '[' + items.map((s) => serializeScalar(s.replace(/,/g, ' ').trim())).join(', ') + ']';
+/** The value part of `key: value` — everything after the key, colon
+ * included — as `yaml` writes the pair. */
+function serializeValue(key: string, value: YamlNode | null): string {
+  if (value === null) return ':';
+  const doc = new Document();
+  const map = new YAMLMap();
+  map.items.push(new Pair(new Scalar(key), value));
+  doc.contents = map;
+  return doc.toString(STRINGIFY).trimEnd().slice(serializeKey(key).length);
 }
 
-function serializeLine(key: string, valueText: string): string {
-  return valueText === '' ? `${key}:` : `${key}: ${valueText}`;
+/** A scalar for edited text, in the style of the value it replaces. */
+function scalarFor(text: string, previous: YamlNode | null): Scalar | null {
+  const type = isScalar(previous) ? previous.type : undefined;
+  if (text === '') return null;
+  if (type === 'BLOCK_LITERAL' || type === 'BLOCK_FOLDED') {
+    const node = new Scalar(text);
+    node.type = type;
+    return node;
+  }
+  if (text.includes('\n')) {
+    const node = new Scalar(text);
+    node.type = 'BLOCK_LITERAL';
+    return node;
+  }
+  if (type === 'QUOTE_DOUBLE' || type === 'QUOTE_SINGLE') {
+    const node = new Scalar(text);
+    node.type = type;
+    return node;
+  }
+  // Plain: written as typed if it reads back as that plain scalar, so
+  // numbers, booleans and dates stay what they are; anything else
+  // becomes a (quoted, if necessary) string.
+  const parsed = parseDocument(text);
+  if (
+    parsed.errors.length === 0 &&
+    isScalar(parsed.contents) &&
+    parsed.contents.type === 'PLAIN' &&
+    parsed.contents.source === text
+  ) {
+    return parsed.contents;
+  }
+  return new Scalar(text);
 }
 
-// Keys must survive parseRow on the way back in. Colons and newlines
-// are structural; leading `#`/`-`/space would demote the line to the
-// raw fallback on the next parse.
+/** A sequence for edited chips; unchanged items keep their node. */
+function seqFor(items: string[], previous: YamlNode | null): YAMLSeq {
+  const seq = new YAMLSeq();
+  const old = isSeq(previous) ? [...(previous.items as Scalar[])] : [];
+  seq.flow = isSeq(previous) ? !!previous.flow : true;
+  seq.items = items.map((item) => {
+    const index = old.findIndex((node) => scalarText(node) === item);
+    return index >= 0 ? old.splice(index, 1)[0] : (scalarFor(item, null) ?? new Scalar(item));
+  });
+  return seq;
+}
+
+// Colons and line breaks in a key are almost certainly typos; leading
+// `#`/`-`/space would read as a comment or a list item.
 function sanitizeKey(raw: string): string {
   return raw.replace(/[:\n\r]/g, '').replace(/^[\s#-]+/, '').trimEnd();
 }
@@ -129,28 +221,27 @@ function findFrontmatterNode(state: EditorState): SyntaxNode | null {
   return syntaxTree(state).topNode.getChild('Frontmatter');
 }
 
-/** Absolute range of the frontmatter line for row `index` (0-based). */
-function rowLineRange(
-  state: EditorState,
-  index: number,
-): { from: number; to: number } | null {
+function currentRow(state: EditorState, index: number): PropertyRow | null {
   const node = findFrontmatterNode(state);
   if (!node) return null;
-  const doc = state.doc;
-  const startLine = doc.lineAt(node.from);
-  const endLine = doc.lineAt(node.to);
-  const lineNumber = startLine.number + 1 + index;
-  if (lineNumber >= endLine.number) return null;
-  const line = doc.line(lineNumber);
-  return { from: line.from, to: line.to };
+  return parseModel(state, node)?.rows[index] ?? null;
 }
 
-function commitRowLine(view: EditorView, index: number, text: string): void {
-  const range = rowLineRange(view.state, index);
-  if (!range) return;
-  if (view.state.sliceDoc(range.from, range.to) === text) return;
+/** Replace the source of a row's key or of its value (`: …`). */
+function commitRow(
+  view: EditorView,
+  index: number,
+  part: 'key' | 'value',
+  serialize: (row: PropertyRow) => string,
+): void {
+  const row = currentRow(view.state, index);
+  if (!row) return;
+  const from = part === 'key' ? row.from : row.keyTo;
+  const to = part === 'key' ? row.keyTo : row.to;
+  const text = serialize(row);
+  if (view.state.sliceDoc(from, to) === text) return;
   view.dispatch({
-    changes: { from: range.from, to: range.to, insert: text },
+    changes: { from, to, insert: text },
     // Coalesce consecutive keystrokes into one undo step (mirrors the
     // table widget's cell-edit tagging).
     annotations: Transaction.userEvent.of('input.type'),
@@ -178,19 +269,18 @@ class PropertiesWidget extends WidgetType {
     super();
   }
 
-  // Structure-only equality: same row count and same scalar/list kind
-  // per row means CM6 keeps the existing DOM, which is what lets the
-  // caret survive the rebuild that follows every commit. Keys and
-  // values are NOT compared — the DOM already shows what the user
-  // typed. (Typing a `[...]` into a scalar cell flips its kind and
-  // rebuilds; the caret drops in that edge and the value re-renders
-  // as chips, which is the desired end state anyway.)
+  // Structure-only equality: same row count and same kind per row means
+  // CM6 keeps the existing DOM, which is what lets the caret survive the
+  // rebuild that follows every commit. Keys and editable values are NOT
+  // compared — the DOM already shows what the user typed. Read-only
+  // source values are, as only the `{ }` mode changes them.
   eq(other: PropertiesWidget): boolean {
     if (other.model.rows.length !== this.model.rows.length) return false;
     for (let i = 0; i < this.model.rows.length; i++) {
-      if ((other.model.rows[i].items === null) !== (this.model.rows[i].items === null)) {
-        return false;
-      }
+      const a = this.model.rows[i];
+      const b = other.model.rows[i];
+      if (a.kind !== b.kind) return false;
+      if (a.kind === 'source' && a.text !== b.text) return false;
     }
     return true;
   }
@@ -261,14 +351,33 @@ function makeSourceButton(view: EditorView): HTMLElement {
 
 // ---- editable cells (mirrors table-widget's makeCell contract) ------
 
+// Text of a cell; line breaks the browser inserted as `<br>` or `<div>`
+// count as `\n`.
+function cellText(el: HTMLElement): string {
+  let text = '';
+  el.childNodes.forEach((child) => {
+    if (child.nodeType === Node.TEXT_NODE) {
+      text += child.textContent ?? '';
+    } else if (child.nodeName === 'BR') {
+      text += '\n';
+    } else if (child instanceof HTMLElement) {
+      if (text !== '' && !text.endsWith('\n')) text += '\n';
+      text += cellText(child);
+    }
+  });
+  return text;
+}
+
+/** Multi-line cells take line breaks with Shift-Enter. */
 function makeEditable(
   className: string,
   text: string,
   commit: (el: HTMLElement) => void,
+  multiline = false,
 ): HTMLElement {
   const el = document.createElement('div');
   el.className = className;
-  el.contentEditable = 'true';
+  el.contentEditable = multiline ? 'plaintext-only' : 'true';
   el.spellcheck = false;
   el.textContent = text;
 
@@ -288,12 +397,11 @@ function makeEditable(
     commit(el);
   });
 
-  // Paste as a single flat line of plain text.
+  // Paste as plain text, flattened to one line unless multi-line.
   el.addEventListener('paste', (event) => {
     event.preventDefault();
-    const pasted = (event.clipboardData?.getData('text/plain') ?? '')
-      .replace(/\s+/g, ' ')
-      .trim();
+    const plain = event.clipboardData?.getData('text/plain') ?? '';
+    const pasted = multiline ? plain.replace(/\r\n?/g, '\n') : plain.replace(/\s+/g, ' ').trim();
     const sel = el.ownerDocument.defaultView?.getSelection();
     if (!sel || sel.rangeCount === 0) return;
     const range = sel.getRangeAt(0);
@@ -305,15 +413,18 @@ function makeEditable(
     commit(el);
   });
 
-  // Enter never inserts a newline in a single-line cell; it advances
-  // to the next editable cell in the grid.
+  // Enter advances to the next editable cell in the grid; Shift-Enter
+  // in a multi-line cell is the browser's line break.
   el.addEventListener('keydown', (event) => {
     if (event.key !== 'Enter') return;
+    if (multiline && event.shiftKey) return;
     event.preventDefault();
     const widget = el.closest<HTMLElement>('.cm-atomic-fm');
     if (!widget) return;
     const cells = Array.from(
-      widget.querySelectorAll<HTMLElement>('[contenteditable="true"], .cm-atomic-fm-chip-input'),
+      widget.querySelectorAll<HTMLElement>(
+        '[contenteditable="true"], [contenteditable="plaintext-only"], .cm-atomic-fm-chip-input',
+      ),
     );
     const next = cells[cells.indexOf(el) + 1];
     next?.focus();
@@ -328,26 +439,28 @@ function makeRow(view: EditorView, row: PropertyRow, index: number): HTMLElement
   rowEl.dataset.index = String(index);
   rowEl.dataset.key = row.key;
 
-  const commitFromDom = () => {
-    const keyEl = rowEl.querySelector<HTMLElement>('.cm-atomic-fm-key');
-    const key = sanitizeKey(keyEl?.textContent ?? '');
+  const commitKey = () => {
+    const key = sanitizeKey(keyEl.textContent ?? '');
     if (key === '') return; // resynced on blur below
     rowEl.dataset.key = key;
-    let valueText: string;
-    if (row.items !== null) {
-      const items = Array.from(
-        rowEl.querySelectorAll<HTMLElement>('.cm-atomic-fm-chip'),
-      ).map((chip) => chip.dataset.item ?? '');
-      valueText = serializeItems(items);
-    } else {
-      const valueEl = rowEl.querySelector<HTMLElement>('.cm-atomic-fm-scalar');
-      const raw = (valueEl?.textContent ?? '').replace(/[\n\r]/g, ' ').trim();
-      valueText = serializeScalar(raw);
-    }
-    commitRowLine(view, index, serializeLine(key, valueText));
+    commitRow(view, index, 'key', () => serializeKey(key));
   };
 
-  const keyEl = makeEditable('cm-atomic-fm-key', row.key, commitFromDom);
+  const commitValue = () => {
+    commitRow(view, index, 'value', (current) => {
+      if (row.kind === 'list') {
+        const items = Array.from(rowEl.querySelectorAll<HTMLElement>('.cm-atomic-fm-chip')).map(
+          (chip) => chip.dataset.item ?? '',
+        );
+        return serializeValue(current.key, seqFor(items, current.value));
+      }
+      const valueEl = rowEl.querySelector<HTMLElement>('.cm-atomic-fm-scalar');
+      const text = valueEl ? cellText(valueEl).trim() : '';
+      return serializeValue(current.key, scalarFor(text, current.value));
+    });
+  };
+
+  const keyEl = makeEditable('cm-atomic-fm-key', row.key, commitKey);
   // An emptied key can't serialize (`: value` isn't a property line);
   // no commit fires while empty, and blur restores the last good key
   // so the DOM and doc can't drift.
@@ -360,10 +473,16 @@ function makeRow(view: EditorView, row: PropertyRow, index: number): HTMLElement
 
   const valueWrap = document.createElement('div');
   valueWrap.className = 'cm-atomic-fm-value';
-  if (row.items !== null) {
-    renderChips(valueWrap, row.items, commitFromDom);
+  if (row.kind === 'list') {
+    renderChips(valueWrap, row.items, commitValue);
+  } else if (row.kind === 'scalar') {
+    valueWrap.appendChild(makeEditable('cm-atomic-fm-scalar', row.text, commitValue, true));
   } else {
-    valueWrap.appendChild(makeEditable('cm-atomic-fm-scalar', row.value, commitFromDom));
+    const source = document.createElement('div');
+    source.className = 'cm-atomic-fm-source';
+    source.textContent = row.text;
+    source.title = 'Edit as YAML source ({ })';
+    valueWrap.appendChild(source);
   }
   rowEl.appendChild(valueWrap);
 
@@ -373,11 +492,14 @@ function makeRow(view: EditorView, row: PropertyRow, index: number): HTMLElement
   remove.textContent = '×';
   remove.title = 'Remove property';
   remove.addEventListener('click', () => {
-    const range = rowLineRange(view.state, index);
-    if (!range) return;
-    // Delete the line including its trailing newline.
+    const current = currentRow(view.state, index);
+    if (!current) return;
+    // Delete the property's lines including the trailing line break.
+    const doc = view.state.doc;
+    const from = doc.lineAt(current.from).from;
+    const to = doc.lineAt(current.to).to;
     view.dispatch({
-      changes: { from: range.from, to: Math.min(range.to + 1, view.state.doc.length) },
+      changes: { from, to: Math.min(to + 1, doc.length) },
       annotations: Transaction.userEvent.of('delete'),
     });
   });

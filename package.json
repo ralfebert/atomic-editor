@@ -68,6 +68,9 @@
     "prepare": "npm run build",
     "prepublishOnly": "npm run typecheck && npm run test && npm run build"
   },
+  "dependencies": {
+    "yaml": "^2.9.1"
+  },
   "peerDependencies": {
     "@codemirror/autocomplete": "^6.0.0",
     "@codemirror/commands": "^6.0.0",
